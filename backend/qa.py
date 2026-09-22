@@ -1,0 +1,125 @@
+"""Push-to-ask Q&A answered by voice (FR-8, FR-9, FR-12).
+
+Push-to-ask, not wake phrase: no false triggers and no extra keyword model
+(ARCHITECTURE §7). The question is the asker's own per-track transcript between
+press and release, so it is attributed like everything else.
+"""
+import asyncio
+import logging
+from collections.abc import Callable
+
+from livekit import rtc
+from livekit.agents import tts
+
+from assembly import Assembly, Publish, render
+from context import RollingSummarizer
+from llm import AllModelsFailed, FallbackLLM
+from models import QAEvent, TranscriptSegment
+
+log = logging.getLogger("lmc.qa")
+
+# How long to wait after release for the STT to finalize the question's last words.
+FINAL_WAIT_S = 2.0
+
+SYSTEM = (
+    "You are a meeting co-pilot answering a participant's spoken question during a "
+    "live meeting. Answer only from the meeting context provided. If the context "
+    "does not contain the answer, say so briefly. Your answer will be spoken aloud: "
+    "at most three short sentences, no markdown, no lists."
+)
+
+
+def make_tts() -> tts.TTS:
+    # Cartesia Sonic streams first audio fast, which is most of the NFR-1 budget.
+    from livekit.plugins import cartesia
+
+    return cartesia.TTS()
+
+
+class QA:
+    def __init__(
+        self,
+        asm: Assembly,
+        summarizer: RollingSummarizer,
+        llm: FallbackLLM,
+        voice: tts.TTS,
+        source: rtc.AudioSource,
+        publish: Publish,
+        flush_stt: Callable[[str], None],
+    ) -> None:
+        self._asm, self._summ, self._llm = asm, summarizer, llm
+        self._tts, self._source, self._publish, self._flush_stt = voice, source, publish, flush_stt
+        self._pressed_at: dict[str, float] = {}
+        self._pending_interim: dict[str, bool] = {}  # speaker has speech not yet finalized
+        self._finalized: dict[str, asyncio.Event] = {}
+        self._speak_lock = asyncio.Lock()  # one answer on the agent's track at a time
+        self.in_flight = 0
+        asm.listen(self._on_segment)
+
+    @property
+    def busy(self) -> bool:
+        return self.in_flight > 0
+
+    def _on_segment(self, seg: TranscriptSegment) -> None:
+        self._pending_interim[seg.speaker_id] = not seg.is_final
+        if seg.is_final and seg.speaker_id in self._finalized:
+            self._finalized[seg.speaker_id].set()
+
+    def ask_start(self, speaker: str) -> None:
+        self._pressed_at[speaker] = self._asm.now()
+
+    async def ask_end(self, speaker: str) -> None:
+        pressed = self._pressed_at.pop(speaker, None)
+        if pressed is None:
+            return
+        asked_ts = self._asm.now()  # question-end: latency is measured from here (FR-12)
+        self.in_flight += 1
+        try:
+            if self._pending_interim.get(speaker):
+                # Force the provider to finalize now rather than waiting on endpointing.
+                ev = self._finalized[speaker] = asyncio.Event()
+                self._flush_stt(speaker)
+                try:
+                    await asyncio.wait_for(ev.wait(), FINAL_WAIT_S)
+                except asyncio.TimeoutError:
+                    log.warning("no final transcript for %s within %.1fs", speaker, FINAL_WAIT_S)
+                finally:
+                    self._finalized.pop(speaker, None)
+            question = " ".join(
+                s.text for s in self._asm.after(pressed) if s.speaker_id == speaker and s.start_ts >= pressed - 0.5
+            ).strip()
+            if not question:
+                await self._publish({"type": "qa_error", "speaker": speaker, "detail": "no question heard"})
+                return
+            await self._answer(speaker, question, asked_ts)
+        finally:
+            self.in_flight -= 1
+
+    async def _answer(self, speaker: str, question: str, asked_ts: float) -> None:
+        ctx = self._summ.context()
+        prompt = (
+            f"ROLLING SUMMARY:\n{ctx.summary or '(no summary yet)'}\n\n"
+            f"RECENT TRANSCRIPT:\n{render(ctx.recent_window) or '(empty)'}\n\n"
+            f"CURRENT MEETING TIME: {int(self._asm.now() // 60)} min\n"
+            f"QUESTION from {speaker}: {question}"
+        )
+        try:
+            answer, model = await self._llm.complete(prompt, system=SYSTEM, deadline_s=20.0)
+        except AllModelsFailed as e:
+            answer, model = "Sorry, I can't reach a language model right now.", f"none ({e})"
+        answer = answer.strip()
+
+        first_audio_ts = -1.0
+        async with self._speak_lock:
+            try:
+                async for audio in self._tts.synthesize(answer):
+                    if first_audio_ts < 0:
+                        first_audio_ts = self._asm.now()
+                    await self._source.capture_frame(audio.frame)
+            except Exception:  # noqa: BLE001 — a TTS outage must not lose the text answer
+                log.exception("TTS failed; answer is still shown in the UI")
+
+        event = QAEvent(question=question, answer=answer, asked_ts=asked_ts, first_audio_ts=first_audio_ts, model_used=model)
+        latency = first_audio_ts - asked_ts if first_audio_ts >= 0 else -1
+        log.info("Q&A latency %.2fs (question-end -> first audio) via %s | Q: %s", latency, model, question)
+        await self._publish({"type": "qa", "event": event.model_dump(), "speaker": speaker, "latency_s": round(latency, 3)})

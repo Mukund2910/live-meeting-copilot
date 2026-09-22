@@ -1,0 +1,176 @@
+# Live Meeting Co-pilot — Architecture & Design Document
+
+**Version:** 1.0
+**Companion to:** `PRD.md`
+**Last updated:** 2026-09-08
+
+---
+
+## 1. System overview
+
+The system is a pipeline of six stages wrapped around a LiveKit room. The agent is itself a LiveKit participant: it subscribes to every human participant's audio, transcribes each independently, maintains a rolling meeting context, answers spoken questions, and speaks answers back into the room.
+
+```mermaid
+flowchart TD
+    subgraph Room["LiveKit Room"]
+        P1["Participant A<br/>(audio track)"]
+        P2["Participant B<br/>(audio track)"]
+        P3["Participant C<br/>(audio track)"]
+        AG["Co-pilot Agent<br/>(participant)"]
+    end
+
+    P1 -->|track A| STTA["STT stream A"]
+    P2 -->|track B| STTB["STT stream B"]
+    P3 -->|track C| STTC["STT stream C"]
+
+    STTA -->|segments + speaker=A| ASM["Transcript Assembly<br/>(timestamp interleave,<br/>speaker-tagged)"]
+    STTB -->|segments + speaker=B| ASM
+    STTC -->|segments + speaker=C| ASM
+
+    ASM --> UI["React Live Transcript UI"]
+    ASM --> BUF["Rolling Transcript Buffer"]
+
+    BUF -->|debounced 60-90s| SUMM["Rolling Summarizer<br/>(LLM via fallback chain)"]
+    SUMM --> CTX["Rolling Context Store<br/>(summary + recent window)"]
+
+    TRIG["Voice Trigger<br/>(wake phrase / push-to-ask)"] --> QA["Live Q&A<br/>(LLM via fallback chain)"]
+    CTX --> QA
+    BUF -->|recent raw window| QA
+    QA --> TTS["TTS Synthesis"]
+    TTS -->|published audio track| AG
+
+    END(["Meeting End"]) --> WRAP["Summary + Action-Item<br/>Extraction (LLM)"]
+    CTX --> WRAP
+    BUF --> WRAP
+    WRAP --> OUT["Structured Output<br/>(decisions, action items)"]
+
+    subgraph LLM["LLM Fallback Chain"]
+        M1["Gemini 2.5 Flash (primary)"]
+        M2["Gemini 2.5 Flash-Lite (fallback 1)"]
+        M3["Groq / local Ollama (fallback 2, optional)"]
+        M1 -.429/5xx + backoff.-> M2
+        M2 -.429/5xx + backoff.-> M3
+    end
+
+    SUMM -.uses.-> LLM
+    QA -.uses.-> LLM
+    WRAP -.uses.-> LLM
+```
+
+---
+
+## 2. Component responsibilities
+
+### 2.1 LiveKit room + agent (FR-1, FR-2)
+The agent process uses the **LiveKit Agents** framework. On joining, it enumerates human participants and subscribes to each one's audio track separately. It does **not** consume a mixed/composited stream. When a participant joins or leaves mid-session, the agent adds or tears down that track's STT session.
+
+### 2.2 Per-track STT (FR-3)
+Each subscribed track gets its own streaming STT session (Deepgram or Whisper streaming). Because each session is bound to exactly one participant's track, every emitted segment is inherently labelled with that participant's identity — attribution is a property of the wiring, not an inference. Segments carry `{speaker_id, text, start_ts, end_ts, is_final}`.
+
+**Why this design:** separating two overlapping voices from a single mixed channel is an unsolved general problem in speech research. LiveKit already delivers per-participant tracks, so the system converts a hard ML problem into a straightforward (if linearly more expensive) engineering pattern: N parallel STT sessions instead of one.
+
+### 2.3 Transcript assembly (FR-4)
+A single assembly service owns transcript ordering. It receives finalized segments from all STT sessions and interleaves them by `start_ts` into one ordered, speaker-tagged transcript. Overlapping segments are preserved (both kept, ordered by start time) rather than dropped or merged. This service is the single source of truth for "what was said, by whom, in what order" and feeds both the UI and the rolling buffer.
+
+**Design decision — overlap rendering:** when two segments overlap in time, they are ordered by start timestamp and rendered as consecutive speaker-tagged lines. An alternative (parallel columns) is noted as a UI stretch option; the timestamp-ordered single stream is the MVP choice because it feeds cleanly into the LLM as ordered text.
+
+### 2.4 Rolling buffer + summarizer (FR-6)
+The rolling buffer holds recent raw transcript. A debounced summarizer fires on a fixed interval (default 60–90s, tunable) — **not** on every transcript update — and folds new content into a maintained rolling summary. The context available to downstream stages is therefore `rolling_summary + recent_raw_window`, which stays bounded regardless of meeting length.
+
+**Trade-off:** detail older than the last summarization cycle may be compressed lossily. The interval is the tuning knob between context fidelity and cost/latency.
+
+### 2.5 LLM fallback chain (FR-7)
+All LLM-using stages (summarizer, Q&A, wrap-up) call a shared client that implements a fallback chain:
+
+1. **Primary:** Gemini 2.5 Flash
+2. **Fallback 1:** Gemini 2.5 Flash-Lite (separate model quota, higher RPM)
+3. **Fallback 2 (optional):** a second provider entirely (Groq free tier or local Ollama) for provider-independence
+
+On a 429 or 5xx, the client applies exponential backoff and cascades to the next model. It reads the error response to back off adaptively — it must **not** hardcode assumed RPM/RPD numbers, because free-tier quotas change without notice. Every fallback/backoff event is logged (FR-11).
+
+### 2.6 Voice trigger + live Q&A (FR-8, FR-9, FR-12)
+A voice trigger (wake phrase such as "Hey co-pilot", or a push-to-ask control in the UI) marks the following utterance as a question. The question text plus `rolling_summary + recent_raw_window` is sent to the LLM, and the answer is synthesized to speech (ElevenLabs or Cartesia) and published back into the room as the agent's audio track. First-audio latency from question-end is measured per event.
+
+### 2.7 End-of-meeting wrap-up (FR-10)
+On meeting end, the agent runs a final LLM pass over the rolling context to produce a structured summary (decisions, topics discussed) and an action-item list (`{owner, task}`). Output is structured (JSON-then-render), not free prose, so it can be displayed or later exported.
+
+---
+
+## 3. Data shapes
+
+```
+TranscriptSegment = {
+  speaker_id: str,
+  text: str,
+  start_ts: float,     # seconds from meeting start
+  end_ts: float,
+  is_final: bool
+}
+
+RollingContext = {
+  summary: str,              # maintained rolling summary
+  recent_window: [TranscriptSegment],  # last N seconds raw
+  last_summarized_ts: float
+}
+
+QAEvent = {
+  question: str,
+  answer: str,
+  asked_ts: float,
+  first_audio_ts: float,     # for latency measurement
+  model_used: str            # which model in the chain answered
+}
+
+WrapUp = {
+  summary: str,
+  decisions: [str],
+  action_items: [{ owner: str, task: str }]
+}
+```
+
+---
+
+## 4. Concurrency model
+
+The hard part of this system is not any single component but their concurrent operation. The design isolates concerns to avoid races:
+
+- Each per-track STT session runs as an **independent async task**; they never write to shared transcript state directly.
+- All segments flow into the **single assembly service**, which is the only writer of ordered transcript state. This makes ordering deterministic and removes cross-task races.
+- The summarizer is **debounced and scheduled**, so it cannot storm the LLM and collide with a Q&A burst. Q&A takes priority; summarization can be deferred a cycle if a Q&A is in flight.
+- The fallback chain absorbs the residual case where summarizer and Q&A still contend for quota.
+
+---
+
+## 5. Technology stack
+
+| Layer | Choice | Notes |
+|-------|--------|-------|
+| Real-time transport | LiveKit + LiveKit Agents SDK | Per-participant tracks are the enabling feature. |
+| STT | Deepgram (streaming) or Whisper streaming | One session per track. |
+| LLM | Gemini 2.5 Flash / Flash-Lite (free tier) | Via fallback chain; Pro is paid-only and out of scope. |
+| Fallback provider (optional) | Groq free tier or local Ollama | Provider-independence for FR-7. |
+| TTS | ElevenLabs or Cartesia | Streaming preferred for latency. |
+| Backend | Python 3.11.5, FastAPI + asyncio | Orchestration, assembly, context, LLM client. |
+| Frontend | React + LiveKit JS client | Join room, render live transcript, push-to-ask control. |
+| Dev environment | Windows, VS Code, Miniconda | No GPU required for MVP. |
+
+---
+
+## 6. Build order (dependency-ordered)
+
+1. **FR-1 → FR-2 → FR-3** single-speaker path: agent joins, subscribes to one track, transcribes it end to end.
+2. **FR-4 → FR-5** multi-speaker: assembly + live UI, verified with a deliberate overlap.
+3. **FR-6 → FR-7** rolling summarizer + fallback chain + backoff.
+4. **FR-8 → FR-9 → FR-12** voice-triggered Q&A + TTS loop + latency measurement.
+5. **FR-10 → FR-11** wrap-up extraction + resilience observability.
+6. Harden, then optionally attempt FR-13/14/15.
+
+Each stage must run end to end before the next begins. Do not build later stages against un-integrated earlier ones.
+
+---
+
+## 7. Open questions to resolve during build
+
+- Wake-phrase detection vs. explicit push-to-ask: start with push-to-ask (simpler, no false triggers), add wake phrase only if time allows.
+- Exact summarization interval: start at 90s, tune down toward 60s if context feels stale in testing.
+- Deepgram vs. Whisper: pick based on which free/trial path is available at build time; interface both behind one STT abstraction so the choice is swappable.

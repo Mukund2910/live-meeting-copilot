@@ -1,0 +1,268 @@
+"""Offline checks for the pipeline logic (no network, no keys).
+
+Run:  cd backend && python -m pytest -q
+"""
+import asyncio
+import time
+from types import SimpleNamespace
+
+import pytest
+from livekit.agents import stt as lk_stt
+
+from assembly import Assembly
+from context import RollingSummarizer
+from llm import AllModelsFailed, FallbackLLM, Model, retry_hint
+from models import TranscriptSegment
+from qa import QA
+from stt import LiveKitSTTSession
+from wrapup import parse_wrapup
+
+
+def seg(who: str, text: str, start: float, end: float, final: bool = True) -> TranscriptSegment:
+    return TranscriptSegment(speaker_id=who, text=text, start_ts=start, end_ts=end, is_final=final)
+
+
+async def noop_publish(msg: dict) -> None:
+    pass
+
+
+class HTTPError(Exception):
+    def __init__(self, code: int, msg: str = "") -> None:
+        super().__init__(msg or f"HTTP {code}")
+        self.code = code
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+# --- FR-3: per-track STT attribution + meeting-clock anchoring -------------
+
+class FakeStream:
+    def __init__(self, events: list) -> None:
+        self._events, self.frames, self.flushed = events, 0, False
+
+    def push_frame(self, frame) -> None:
+        self.frames += 1
+
+    def end_input(self) -> None: ...
+
+    def flush(self) -> None:
+        self.flushed = True
+
+    async def aclose(self) -> None: ...
+
+    def __aiter__(self):
+        return self._gen()
+
+    async def _gen(self):
+        for ev in self._events:
+            await asyncio.sleep(0)
+            yield ev
+
+
+def test_stt_session_attributes_every_segment_to_its_track():
+    def ev(kind, text, s, e):
+        return lk_stt.SpeechEvent(type=kind, alternatives=[lk_stt.SpeechData(language="en", text=text, start_time=s, end_time=e)])
+
+    events = [
+        lk_stt.SpeechEvent(type=lk_stt.SpeechEventType.START_OF_SPEECH),
+        ev(lk_stt.SpeechEventType.INTERIM_TRANSCRIPT, "hello", 0.1, 0.5),
+        ev(lk_stt.SpeechEventType.FINAL_TRANSCRIPT, "hello team", 0.1, 0.9),
+        ev(lk_stt.SpeechEventType.FINAL_TRANSCRIPT, "   ", 1.0, 1.1),  # empty -> dropped
+    ]
+    provider = SimpleNamespace(stream=lambda: FakeStream(events))
+
+    async def frames():
+        for _ in range(3):
+            yield object()
+
+    async def go():
+        t0 = time.time() - 10.0  # this track subscribed 10s into the meeting
+        return [s async for s in LiveKitSTTSession(provider, "alice", t0).run(frames())]
+
+    out = run(go())
+    assert [s.speaker_id for s in out] == ["alice", "alice"]
+    assert [s.is_final for s in out] == [False, True]
+    assert 10.0 <= out[1].start_ts < 10.5 and out[1].text == "hello team"
+
+
+# --- FR-4: assembly ordering with overlap ----------------------------------
+
+def test_assembly_interleaves_and_preserves_overlap():
+    async def go():
+        published: list[dict] = []
+
+        async def pub(m: dict) -> None:
+            published.append(m)
+
+        asm = Assembly(pub)
+        task = asyncio.create_task(asm.run())
+        # Alice speaks 10-15s, Bob overlaps 12-13s; Bob's final arrives first.
+        asm.submit(seg("bob", "wait, what?", 12.0, 13.0))
+        asm.submit(seg("alice", "the budget is", 10.0, 12.0, final=False))
+        asm.submit(seg("alice", "the budget is fifty thousand", 10.0, 15.0))
+        asm.submit(seg("carol", "ok", 16.0, 16.5))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        return asm, published
+
+    asm, published = run(go())
+    assert [(s.speaker_id, s.start_ts) for s in asm.transcript] == [("alice", 10.0), ("bob", 12.0), ("carol", 16.0)]
+    assert all(s.is_final for s in asm.transcript)  # interims never enter transcript state
+    assert len(published) == 4  # but the UI sees them
+
+
+# --- FR-7 / FR-11: fallback chain -------------------------------------------
+
+def test_retry_hint_parsing():
+    assert retry_hint(Exception("{'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '36s'}")) == 36.0
+    assert retry_hint(SimpleNamespace(response=SimpleNamespace(headers={"retry-after": "7"}))) == 7.0
+    assert retry_hint(Exception("nothing here")) is None
+
+
+def make_chain(behaviours: dict[str, list], events: list) -> FallbackLLM:
+    def model(name: str) -> Model:
+        async def call(system: str, prompt: str, json_mode: bool) -> str:
+            b = behaviours[name].pop(0) if behaviours[name] else "ok"
+            if isinstance(b, Exception):
+                raise b
+            return b
+
+        return Model(name, call)
+
+    return FallbackLLM([model(n) for n in behaviours], events.append)
+
+
+def test_429_cascades_to_next_model_using_provider_hint():
+    events: list = []
+    chain = make_chain({"flash": [HTTPError(429, "'retryDelay': '30s'")], "lite": ["from lite"]}, events)
+    text, used = run(chain.complete("q"))
+    assert (text, used) == ("from lite", "lite")
+    backoff = next(e for e in events if e["kind"] == "backoff")
+    assert backoff["model"] == "flash" and backoff["delay_s"] == 30.0
+    # flash is still cooling down, so the next call goes straight to lite
+    assert run(chain.complete("q"))[1] == "lite"
+
+
+def test_exponential_backoff_without_hint_then_recovers():
+    events: list = []
+    chain = make_chain({"flash": [HTTPError(503), "recovered"], "lite": [HTTPError(500)] * 5}, events)
+    text, used = run(chain.complete("q", deadline_s=10))
+    assert (text, used) == ("recovered", "flash")
+    assert [e["kind"] for e in events].count("backoff") >= 2
+    assert any(e["kind"] == "wait" for e in events)
+
+
+def test_simulated_rate_limit_is_visible_and_cascades():
+    events: list = []
+    chain = make_chain({"flash": [], "lite": []}, events)
+    chain.simulate_rate_limit()
+    _, used = run(chain.complete("q"))
+    assert used == "lite"
+    assert any(e["kind"] == "backoff" and e["status"] == 429 for e in events)
+
+
+def test_non_retryable_and_invalid_output_cascade_then_fail():
+    events: list = []
+    chain = make_chain({"flash": [HTTPError(401)], "lite": ["not json"]}, events)
+    with pytest.raises(AllModelsFailed):
+        run(chain.complete("q", validate=parse_wrapup))
+
+
+def test_gives_up_when_everything_cools_past_deadline():
+    chain = make_chain({"flash": [HTTPError(429, "'retryDelay': '600s'")]}, [])
+    with pytest.raises(AllModelsFailed):
+        run(chain.complete("q", deadline_s=5))
+
+
+# --- FR-6: rolling summary keeps context bounded -----------------------------
+
+def test_summarizer_folds_settled_segments_and_bounds_context():
+    async def go():
+        asm = Assembly(noop_publish)
+        asm.t0 = time.time() - 300  # 5 minutes into the meeting
+        for i in range(0, 290, 10):
+            asm._apply(seg("alice", f"point {i}", i, i + 5))
+        prompts: list[str] = []
+
+        async def call(system: str, prompt: str, json_mode: bool) -> str:
+            prompts.append(prompt)
+            return "SUMMARY v1"
+
+        summ = RollingSummarizer(asm, FallbackLLM([Model("m", call)]), noop_publish, lambda: False, 90, 60)
+        await summ.summarize_once()
+        return asm, summ, prompts
+
+    asm, summ, prompts = run(go())
+    assert summ.summary == "SUMMARY v1"
+    assert "point 280" in prompts[0]  # ended at 285 <= 300 - SETTLE_S
+    ctx = summ.context()
+    # after summarizing, only the trailing raw window remains, not the whole transcript
+    assert 0 < len(ctx.recent_window) < len(asm.transcript)
+    assert all(s.end_ts > asm.now() - 61 for s in ctx.recent_window)
+
+
+# --- FR-8 / FR-9 / FR-12: push-to-ask Q&A ------------------------------------
+
+def test_push_to_ask_answers_by_voice_and_measures_latency():
+    async def go():
+        published: list[dict] = []
+
+        async def pub(m: dict) -> None:
+            published.append(m)
+
+        asm = Assembly(pub)
+        asm_task = asyncio.create_task(asm.run())
+
+        async def call(system: str, prompt: str, json_mode: bool) -> str:
+            assert "QUESTION from bob: what was the budget" in prompt
+            assert "fifty thousand" in prompt
+            return "The budget is fifty thousand."
+
+        chain = FallbackLLM([Model("m", call)])
+        summ = RollingSummarizer(asm, chain, pub, lambda: False, 90, 120)
+        frames: list = []
+        voice = SimpleNamespace(synthesize=lambda text: _agen([SimpleNamespace(frame="f1"), SimpleNamespace(frame="f2")]))
+
+        async def capture(f) -> None:
+            frames.append(f)
+
+        flushed: list[str] = []
+
+        def flush(who: str) -> None:
+            flushed.append(who)
+            asm.submit(seg("bob", "what was the budget", asm.now() - 0.2, asm.now() + 0.1))
+
+        qa = QA(asm, summ, chain, voice, SimpleNamespace(capture_frame=capture), pub, flush)
+        asm.submit(seg("alice", "budget is fifty thousand", 0.0, 0.5))
+        qa.ask_start("bob")
+        await asyncio.sleep(0.05)  # Windows time.time() ticks ~15ms
+        asm.submit(seg("bob", "what was", asm.now(), asm.now() + 0.2, final=False))
+        await asyncio.sleep(0.01)
+        await qa.ask_end("bob")
+        asm_task.cancel()
+        return published, frames, flushed, qa
+
+    published, frames, flushed, qa = run(go())
+    assert flushed == ["bob"]  # pending interim forced a finalize
+    assert frames == ["f1", "f2"]
+    ev = next(m for m in published if m["type"] == "qa")
+    assert ev["event"]["question"] == "what was the budget"
+    assert ev["event"]["model_used"] == "m"
+    assert 0 <= ev["latency_s"] < 1
+    assert not qa.busy
+
+
+async def _agen(items):
+    for i in items:
+        yield i
+
+
+# --- FR-10: structured wrap-up is validated ----------------------------------
+
+def test_parse_wrapup_accepts_fenced_json_and_rejects_bad_shape():
+    w = parse_wrapup('```json\n{"summary": "s", "decisions": ["d"], "action_items": [{"owner": "alice", "task": "t"}]}\n```')
+    assert w.action_items[0].owner == "alice"
+    with pytest.raises(Exception):
+        parse_wrapup('{"summary": "s"}')
