@@ -56,7 +56,7 @@ cd frontend; npm install; cd ..
 
 ```powershell
 # 1. agent worker — auto-joins every new room
-cd backend; python agent.py dev
+cd backend; $env:PYTHONUTF8=1; python agent.py dev
 
 # 2. token server
 cd backend; uvicorn server:app --port 8000
@@ -64,6 +64,8 @@ cd backend; uvicorn server:app --port 8000
 # 3. web client
 cd frontend; npm run dev        # open http://localhost:5173
 ```
+
+`PYTHONUTF8=1` matters on Windows: Sarvam returns `₹` and Indian-language text, and the default cp1252 console throws on those when logging transcripts.
 
 Open the client in 2–3 browser windows (or devices), join the **same room** with **different names**. Use headphones so one speaker's mic doesn't pick up another's audio.
 
@@ -75,7 +77,17 @@ Open the client in 2–3 browser windows (or devices), join the **same room** wi
 4. **Fallback** — click **Simulate 429**, then ask a question or click **Summarize now**. The System log shows `backoff · gemini-2.5-flash · HTTP 429…` followed by `fallback · gemini-2.5-flash-lite`.
 5. **Wrap-up** — click **End meeting** (or everyone leaves). Summary, decisions and `owner: task` action items appear; the agent also logs the JSON.
 
-Offline checks (no keys needed): `cd backend; python -m pytest -q`
+Offline checks (no keys needed): `cd backend; python -m pytest -q` (13 checks)
+
+### Measured on a real run
+
+Against LiveKit Cloud with real Sarvam STT/TTS and Gemini 2.5 Flash, two speakers with deliberately overlapping speech:
+
+| | |
+|---|---|
+| Q&A latency, question-end → first audio | **3.3s** (Gemini ~1.0–1.4s, Sarvam TTS first frame ~0.65s streamed) |
+| Attribution across overlap | correct — each speaker's line under their own name |
+| Wrap-up | decisions plus `Priya → vendor report by Friday`, `Alice → approve budget Monday` |
 
 ## Known limits
 
@@ -84,4 +96,7 @@ Offline checks (no keys needed): `cd backend; python -m pytest -q`
 - Older detail is compressed lossily into the rolling summary every `SUMMARY_INTERVAL_S` (default 90s). Lower it if Q&A answers feel stale.
 - A client that joins late sees the transcript only from the moment it joined; the agent's context is unaffected.
 - Push-to-ask only; no wake phrase (ARCHITECTURE §7 — add if time allows).
+- **Sarvam sends no per-segment start times**, so an utterance's start is taken from its VAD start-of-speech mark (`backend/stt.py`). Ordering across speakers depends on this; a provider that supplies real timestamps (Deepgram) is used directly.
+- **Sarvam commits finals seconds after speech ends** under VAD endpointing, which is longer than the answer latency budget. A question therefore falls back to the streamed interim text, which can clip a trailing word. Waiting for the final instead would add ~2s to every answer.
+- Next latency win, if needed: stream the LLM answer sentence-by-sentence into the TTS instead of waiting for the full completion (~1s).
 - Stretch goals FR-13/14/15 are not built.

@@ -26,6 +26,19 @@ async def noop_publish(msg: dict) -> None:
     pass
 
 
+class FakeTTS:
+    """Mirrors the livekit TTS surface: non-streaming providers raise on stream()."""
+
+    def __init__(self, frames: list) -> None:
+        self._frames = frames
+
+    def stream(self):
+        raise NotImplementedError
+
+    def synthesize(self, text: str):
+        return _agen([SimpleNamespace(frame=f) for f in self._frames])
+
+
 class HTTPError(Exception):
     def __init__(self, code: int, msg: str = "") -> None:
         super().__init__(msg or f"HTTP {code}")
@@ -87,6 +100,29 @@ def test_stt_session_attributes_every_segment_to_its_track():
     assert [s.is_final for s in out] == [False, True, False]
     assert 10.0 <= out[1].start_ts < 10.5 and out[1].text == "hello team"
     assert out[2].start_ts >= 10.0  # untimed interim lands at "now", not at 00:00
+
+
+def test_final_without_provider_start_time_uses_speech_start_mark():
+    # Sarvam's realtime API sends no start_s, only an end position and a VAD
+    # start-of-speech event; ordering across speakers depends on recovering it.
+    events = [
+        lk_stt.SpeechEvent(type=lk_stt.SpeechEventType.START_OF_SPEECH),
+        lk_stt.SpeechEvent(
+            type=lk_stt.SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[lk_stt.SpeechData(language="en", text="hello", start_time=0.0, end_time=9.0)],
+        ),
+    ]
+    provider = SimpleNamespace(stream=lambda: FakeStream(events))
+
+    async def frames():
+        yield object()
+
+    async def go():
+        return [s async for s in LiveKitSTTSession(provider, "bob", time.time() - 30.0).run(frames())]
+
+    out = run(go())
+    assert 30.0 <= out[0].start_ts < 30.5  # speech start, not the meeting start
+    assert out[0].end_ts == 39.0  # offset + provider's audio position
 
 
 # --- FR-4: assembly ordering with overlap ----------------------------------
@@ -225,7 +261,7 @@ def test_push_to_ask_answers_by_voice_and_measures_latency():
         chain = FallbackLLM([Model("m", call)])
         summ = RollingSummarizer(asm, chain, pub, lambda: False, 90, 120)
         frames: list = []
-        voice = SimpleNamespace(synthesize=lambda text: _agen([SimpleNamespace(frame="f1"), SimpleNamespace(frame="f2")]))
+        voice = FakeTTS(["f1", "f2"])
 
         async def capture(f) -> None:
             frames.append(f)
@@ -240,8 +276,7 @@ def test_push_to_ask_answers_by_voice_and_measures_latency():
         asm.submit(seg("alice", "budget is fifty thousand", 0.0, 0.5))
         qa.ask_start("bob")
         await asyncio.sleep(0.05)  # Windows time.time() ticks ~15ms
-        asm.submit(seg("bob", "what was", asm.now(), asm.now() + 0.2, final=False))
-        await asyncio.sleep(0.01)
+        # No interim and no final yet: release must force a finalize to get the question.
         await qa.ask_end("bob")
         asm_task.cancel()
         return published, frames, flushed, qa
@@ -254,6 +289,41 @@ def test_push_to_ask_answers_by_voice_and_measures_latency():
     assert ev["event"]["model_used"] == "m"
     assert 0 <= ev["latency_s"] < 1
     assert not qa.busy
+
+
+def test_question_falls_back_to_interim_when_final_never_commits():
+    async def go():
+        published: list[dict] = []
+
+        async def pub(m: dict) -> None:
+            published.append(m)
+
+        asm = Assembly(pub)
+        task = asyncio.create_task(asm.run())
+
+        async def call(system: str, prompt: str, json_mode: bool) -> str:
+            return "Five lakh rupees."
+
+        chain = FallbackLLM([Model("m", call)])
+        summ = RollingSummarizer(asm, chain, pub, lambda: False, 90, 120)
+        voice = FakeTTS(["f"])
+
+        async def capture(f) -> None: ...
+
+        qa = QA(asm, summ, chain, voice, SimpleNamespace(capture_frame=capture), pub, lambda who: None)
+        qa.ask_start("bob")
+        await asyncio.sleep(0.05)
+        # Only an interim ever arrives — the provider's VAD has not committed yet.
+        asm.submit(seg("bob", "what is the budget", asm.now(), asm.now(), final=False))
+        await asyncio.sleep(0.01)
+        t0 = time.monotonic()
+        await qa.ask_end("bob")
+        return published, time.monotonic() - t0
+
+    published, elapsed = run(go())
+    ev = next(m for m in published if m["type"] == "qa")
+    assert ev["event"]["question"] == "what is the budget"
+    assert elapsed < 3.0  # waited for the final, then moved on rather than dropping the question
 
 
 async def _agen(items):

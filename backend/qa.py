@@ -19,8 +19,10 @@ from models import QAEvent, TranscriptSegment
 
 log = logging.getLogger("lmc.qa")
 
-# How long to wait after release for the STT to finalize the question's last words.
-FINAL_WAIT_S = 2.0
+# How long to wait after release for the STT to finalize the question's last words
+# before falling back to the interim text. Kept short: it is spent inside the
+# question-end -> first-audio latency the demo measures (NFR-1).
+FINAL_WAIT_S = 1.2
 # A final ending this close to the release counts as covering the whole question.
 COVERED_GRACE_S = 0.3
 
@@ -58,6 +60,7 @@ class QA:
         self._tts, self._source, self._publish, self._flush_stt = voice, source, publish, flush_stt
         self._pressed_at: dict[str, float] = {}
         self._finalized: dict[str, asyncio.Event] = {}
+        self._last_interim: dict[str, TranscriptSegment] = {}
         self._speak_lock = asyncio.Lock()  # one answer on the agent's track at a time
         self.in_flight = 0
         asm.listen(self._on_segment)
@@ -67,8 +70,17 @@ class QA:
         return self.in_flight > 0
 
     def _on_segment(self, seg: TranscriptSegment) -> None:
-        if seg.is_final and seg.speaker_id in self._finalized:
+        if not seg.is_final:
+            self._last_interim[seg.speaker_id] = seg
+            return
+        # A final supersedes the interim text it was built from.
+        self._last_interim.pop(seg.speaker_id, None)
+        if seg.speaker_id in self._finalized:
             self._finalized[seg.speaker_id].set()
+
+    def _have_interim(self, speaker: str, pressed: float) -> bool:
+        seg = self._last_interim.get(speaker)
+        return seg is not None and seg.start_ts >= pressed - 0.5
 
     def ask_start(self, speaker: str) -> None:
         self._pressed_at[speaker] = self._asm.now()
@@ -86,7 +98,7 @@ class QA:
             covered = any(
                 s.speaker_id == speaker and s.end_ts >= asked_ts - COVERED_GRACE_S for s in self._asm.after(pressed)
             )
-            if not covered:
+            if not covered and not self._have_interim(speaker, pressed):
                 # Force the provider to finalize now rather than waiting on endpointing.
                 ev = self._finalized[speaker] = asyncio.Event()
                 self._flush_stt(speaker)
@@ -96,15 +108,49 @@ class QA:
                     log.warning("no final transcript for %s within %.1fs", speaker, FINAL_WAIT_S)
                 finally:
                     self._finalized.pop(speaker, None)
-            question = " ".join(
+            parts = [
                 s.text for s in self._asm.after(pressed) if s.speaker_id == speaker and s.start_ts >= pressed - 0.5
-            ).strip()
+            ]
+            # Providers that end turns on VAD can take seconds to commit the final —
+            # longer than the answer latency budget. The interim text is already
+            # accurate enough to answer from, so use it rather than making the
+            # asker wait (or losing the question entirely).
+            if self._have_interim(speaker, pressed):
+                parts.append(self._last_interim[speaker].text)
+            question = " ".join(parts).strip()
             if not question:
                 await self._publish({"type": "qa_error", "speaker": speaker, "detail": "no question heard"})
                 return
             await self._answer(speaker, question, asked_ts)
         finally:
             self.in_flight -= 1
+
+    async def _speak(self, text: str) -> float:
+        """Plays text on the agent's track; returns the meeting time of the first frame."""
+        first_audio_ts = -1.0
+        try:
+            # Streaming starts audio well before synthesis finishes (~0.4s earlier
+            # with Sarvam), which is a meaningful share of the NFR-1 budget.
+            stream = self._tts.stream()
+        except NotImplementedError:
+            stream = None
+        async with self._speak_lock:  # one answer on the agent's track at a time
+            try:
+                if stream is not None:
+                    stream.push_text(text)
+                    stream.flush()
+                    stream.end_input()
+                audio_source = stream if stream is not None else self._tts.synthesize(text)
+                async for audio in audio_source:
+                    if first_audio_ts < 0:
+                        first_audio_ts = self._asm.now()
+                    await self._source.capture_frame(audio.frame)
+            except Exception:  # noqa: BLE001 — a TTS outage must not lose the text answer
+                log.exception("TTS failed; answer is still shown in the UI")
+            finally:
+                if stream is not None:
+                    await stream.aclose()
+        return first_audio_ts
 
     async def _answer(self, speaker: str, question: str, asked_ts: float) -> None:
         ctx = self._summ.context()
@@ -120,15 +166,7 @@ class QA:
             answer, model = "Sorry, I can't reach a language model right now.", f"none ({e})"
         answer = answer.strip()
 
-        first_audio_ts = -1.0
-        async with self._speak_lock:
-            try:
-                async for audio in self._tts.synthesize(answer):
-                    if first_audio_ts < 0:
-                        first_audio_ts = self._asm.now()
-                    await self._source.capture_frame(audio.frame)
-            except Exception:  # noqa: BLE001 — a TTS outage must not lose the text answer
-                log.exception("TTS failed; answer is still shown in the UI")
+        first_audio_ts = await self._speak(answer)
 
         event = QAEvent(question=question, answer=answer, asked_ts=asked_ts, first_audio_ts=first_audio_ts, model_used=model)
         latency = first_audio_ts - asked_ts if first_audio_ts >= 0 else -1
