@@ -20,6 +20,8 @@ log = logging.getLogger("lmc.qa")
 
 # How long to wait after release for the STT to finalize the question's last words.
 FINAL_WAIT_S = 2.0
+# A final ending this close to the release counts as covering the whole question.
+COVERED_GRACE_S = 0.3
 
 SYSTEM = (
     "You are a meeting co-pilot answering a participant's spoken question during a "
@@ -50,7 +52,6 @@ class QA:
         self._asm, self._summ, self._llm = asm, summarizer, llm
         self._tts, self._source, self._publish, self._flush_stt = voice, source, publish, flush_stt
         self._pressed_at: dict[str, float] = {}
-        self._pending_interim: dict[str, bool] = {}  # speaker has speech not yet finalized
         self._finalized: dict[str, asyncio.Event] = {}
         self._speak_lock = asyncio.Lock()  # one answer on the agent's track at a time
         self.in_flight = 0
@@ -61,7 +62,6 @@ class QA:
         return self.in_flight > 0
 
     def _on_segment(self, seg: TranscriptSegment) -> None:
-        self._pending_interim[seg.speaker_id] = not seg.is_final
         if seg.is_final and seg.speaker_id in self._finalized:
             self._finalized[seg.speaker_id].set()
 
@@ -75,7 +75,13 @@ class QA:
         asked_ts = self._asm.now()  # question-end: latency is measured from here (FR-12)
         self.in_flight += 1
         try:
-            if self._pending_interim.get(speaker):
+            # Wait only when no final yet covers speech up to the moment of release —
+            # otherwise the question's last words get clipped, and waiting when the
+            # transcript is already complete would just add latency.
+            covered = any(
+                s.speaker_id == speaker and s.end_ts >= asked_ts - COVERED_GRACE_S for s in self._asm.after(pressed)
+            )
+            if not covered:
                 # Force the provider to finalize now rather than waiting on endpointing.
                 ev = self._finalized[speaker] = asyncio.Event()
                 self._flush_stt(speaker)
