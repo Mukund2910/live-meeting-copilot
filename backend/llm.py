@@ -119,12 +119,19 @@ class FallbackLLM:
                         self._simulate -= 1
                         raise SimulatedRateLimit("simulated 429 (FR-11 demo)")
                     remaining = max(give_up_at - time.monotonic(), 1.0)
-                    text = await asyncio.wait_for(m.call(system, prompt, json_mode), min(CALL_TIMEOUT_S, remaining))
+                    allotted = min(CALL_TIMEOUT_S, remaining)
+                    text = await asyncio.wait_for(m.call(system, prompt, json_mode), allotted)
                     if validate:
                         validate(text)
                 except Exception as e:  # noqa: BLE001 — every failure must cascade, not crash the meeting
                     status = status_of(e)
-                    if status is not None and (status == 429 or status >= 500):
+                    if isinstance(e, asyncio.TimeoutError) and allotted < CALL_TIMEOUT_S:
+                        # We cut the call short to respect this caller's deadline. That is
+                        # our constraint, not the model misbehaving — skip it for the rest
+                        # of this call but do not cool it down for later ones.
+                        dead.add(m.name)
+                        self._emit("deadline", m.name, f"call cut short after {allotted:.1f}s by this request's deadline")
+                    elif status is not None and (status == 429 or status >= 500):
                         self._backoff(m.name, e, status)
                     else:
                         dead.add(m.name)
@@ -148,18 +155,33 @@ def _gemini(model: str) -> Model:
     from google.genai import types
 
     client = genai.Client()  # reads GEMINI_API_KEY / GOOGLE_API_KEY; SDK retries off by default
+    # Thinking adds seconds of latency and these tasks are recall, not reasoning —
+    # but model generations differ on whether they accept being told to skip it
+    # (Gemini 3.5 rejects thinking_budget=0 with a 400). Learn it per model rather
+    # than keeping a list of model names that would rot.
+    disable_thinking = True
+
+    def config(system: str, json_mode: bool, thinking: bool) -> "types.GenerateContentConfig":
+        return types.GenerateContentConfig(
+            system_instruction=system or None,
+            response_mime_type="application/json" if json_mode else None,
+            thinking_config=types.ThinkingConfig(thinking_budget=0) if thinking else None,
+        )
 
     async def call(system: str, prompt: str, json_mode: bool) -> str:
-        resp = await client.aio.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system or None,
-                response_mime_type="application/json" if json_mode else None,
-                # Thinking adds seconds of latency; the tasks here are recall, not reasoning.
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
-            ),
-        )
+        nonlocal disable_thinking
+        try:
+            resp = await client.aio.models.generate_content(
+                model=model, contents=prompt, config=config(system, json_mode, disable_thinking)
+            )
+        except Exception as e:
+            if not (disable_thinking and status_of(e) == 400):
+                raise
+            disable_thinking = False
+            log.info("%s rejected thinking_budget=0; retrying without it", model)
+            resp = await client.aio.models.generate_content(
+                model=model, contents=prompt, config=config(system, json_mode, False)
+            )
         return resp.text or ""
 
     return Model(model, call)
@@ -186,7 +208,11 @@ def from_env(on_event: OnEvent = lambda e: None) -> FallbackLLM:
     # Google retires model versions; the chain shape is fixed.
     models = [
         _gemini(os.getenv("GEMINI_PRIMARY_MODEL", "gemini-2.5-flash")),
-        _gemini(os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite")),
+        # gemini-2.5-flash-lite (the PRD's choice) now 404s for new API keys.
+        # Of the replacements, 3.1-flash-lite measured 4-8s per call against
+        # 3.5-flash-lite's 2-20s, and a fallback that slow would miss the Q&A
+        # deadline — so predictability wins here over being newest.
+        _gemini(os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")),
     ]
     if os.getenv("GROQ_API_KEY"):
         models.append(_groq(os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")))

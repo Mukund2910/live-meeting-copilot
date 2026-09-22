@@ -15,7 +15,9 @@ A real-time, speaker-attributed voice agent for live meetings. It joins a LiveKi
 
 1. **Per-track STT, not diarization** — attribution comes from LiveKit's per-participant tracks, sidestepping the unsolved single-channel overlap problem.
 2. **Rolling summary + recent window, not full transcript** — context stays bounded regardless of meeting length.
-3. **LLM fallback chain with adaptive backoff** — Gemini 2.5 Flash → Flash-Lite → optional Groq/Ollama; free-tier only, no hardcoded quota numbers.
+3. **LLM fallback chain with adaptive backoff** — Gemini 2.5 Flash → a Flash-Lite model → optional Groq; free-tier only, no hardcoded quota numbers.
+
+> **Model availability drifts.** `gemini-2.5-flash-lite`, the PRD's fallback, now returns 404 for new API keys, so the default fallback is `gemini-3.1-flash-lite` (measured 4–8s/call versus `gemini-3.5-flash-lite`'s erratic 2–20s). Both are overridable via `GEMINI_PRIMARY_MODEL` / `GEMINI_FALLBACK_MODEL` — check them before a demo. Gemini 3.5+ also rejects `thinking_budget=0`; the client detects that per model and retries without it.
 
 ## Stack
 
@@ -85,9 +87,10 @@ Against LiveKit Cloud with real Sarvam STT/TTS and Gemini 2.5 Flash, two speaker
 
 | | |
 |---|---|
-| Q&A latency, question-end → first audio | **3.3s** (Gemini ~1.0–1.4s, Sarvam TTS first frame ~0.65s streamed) |
+| Q&A latency, question-end → first audio | **3.3–4.0s** across runs (Gemini ~1.0–1.4s, Sarvam TTS first frame ~0.65s streamed) |
 | Attribution across overlap | correct — each speaker's line under their own name |
 | Wrap-up | decisions plus `Priya → vendor report by Friday`, `Alice → approve budget Monday` |
+| Fallback chain | a **real** free-tier 429 (28s retry hint) was absorbed mid-run: backed off, cascaded to the fallback model, wrap-up still produced |
 
 ## Known limits
 

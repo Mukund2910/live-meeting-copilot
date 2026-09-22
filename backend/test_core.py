@@ -11,6 +11,7 @@ from livekit.agents import stt as lk_stt
 
 from assembly import Assembly
 from context import RollingSummarizer
+import llm
 from llm import AllModelsFailed, FallbackLLM, Model, retry_hint
 from models import TranscriptSegment
 from qa import QA
@@ -206,6 +207,33 @@ def test_non_retryable_and_invalid_output_cascade_then_fail():
     chain = make_chain({"flash": [HTTPError(401)], "lite": ["not json"]}, events)
     with pytest.raises(AllModelsFailed):
         run(chain.complete("q", validate=parse_wrapup))
+
+
+def test_gemini_retries_without_thinking_config_when_model_rejects_it(monkeypatch):
+    # Gemini 3.5 rejects thinking_budget=0 with a 400; the chain must adapt
+    # rather than losing that model from the chain entirely.
+    calls: list = []
+
+    class FakeModels:
+        async def generate_content(self, *, model, contents, config):
+            calls.append(config.thinking_config)
+            if config.thinking_config is not None:
+                raise HTTPError(400, "Request contains an invalid argument.")
+            return SimpleNamespace(text="hi")
+
+    class FakeClient:
+        aio = SimpleNamespace(models=FakeModels())
+
+        def __init__(self, *a, **k) -> None: ...
+
+    from google import genai
+
+    monkeypatch.setattr(genai, "Client", FakeClient)
+    m = llm._gemini("gemini-3.5-flash-lite")
+    assert run(m.call("sys", "prompt", False)) == "hi"
+    assert len(calls) == 2 and calls[0] is not None and calls[1] is None
+    run(m.call("sys", "prompt", False))  # remembers, does not retry again
+    assert len(calls) == 3
 
 
 def test_gives_up_when_everything_cools_past_deadline():
