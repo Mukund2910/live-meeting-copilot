@@ -19,18 +19,20 @@ A real-time, speaker-attributed voice agent for live meetings. It joins a LiveKi
 
 ## Stack
 
-LiveKit (+ Agents SDK) · Deepgram/Whisper streaming STT · Gemini 2.5 Flash/Flash-Lite · ElevenLabs/Cartesia TTS · Python 3.11.5 (FastAPI + asyncio) · React + LiveKit JS.
+LiveKit (+ Agents SDK) · Sarvam streaming STT + TTS · Gemini 2.5 Flash/Flash-Lite · Python 3.11.5 (FastAPI + asyncio) · React + LiveKit JS.
+
+STT and TTS both come from Sarvam (`saaras:v3-realtime` / `bulbul:v3`), chosen for Indian-language and Indian-English meetings. Each sits behind one factory function — `make_provider()` in `backend/stt.py` and `make_tts()` in `backend/qa.py` — so switching back to Deepgram/Cartesia is a one-line change in each.
 
 ## Layout
 
 | File | Requirement |
 |------|-------------|
 | `backend/agent.py` | FR-1, FR-2 — joins the room, one STT task per human audio track, data-channel wiring |
-| `backend/stt.py` | FR-3 — `STTSession` interface; Deepgram behind it |
+| `backend/stt.py` | FR-3 — `STTSession` interface; Sarvam realtime STT behind it |
 | `backend/assembly.py` | FR-4 — single writer of the ordered transcript |
 | `backend/context.py` | FR-6 — debounced rolling summarizer, bounded `RollingContext` |
 | `backend/llm.py` | FR-7, FR-11 — fallback chain, adaptive backoff, simulated 429 |
-| `backend/qa.py` | FR-8, FR-9, FR-12 — push-to-ask, Cartesia TTS, latency logging |
+| `backend/qa.py` | FR-8, FR-9, FR-12 — push-to-ask, Sarvam TTS, latency logging |
 | `backend/wrapup.py` | FR-10 — JSON-validated summary, decisions, action items |
 | `backend/server.py` | token endpoint for the client |
 | `backend/models.py` | data shapes from ARCHITECTURE §3 |
@@ -38,7 +40,9 @@ LiveKit (+ Agents SDK) · Deepgram/Whisper streaming STT · Gemini 2.5 Flash/Fla
 
 ## Setup (Windows, Miniconda)
 
-You need free accounts/keys for: **LiveKit Cloud** (or a local `livekit-server --dev`), **Deepgram**, **Gemini** (AI Studio), **Cartesia**. Groq is optional.
+You need free accounts/keys for: **LiveKit Cloud** (or a local `livekit-server --dev`), **Sarvam** (one key covers STT and TTS), and **Gemini** (AI Studio). Groq is optional.
+
+Set the meeting language with `SARVAM_STT_LANGUAGE` / `SARVAM_TTS_LANGUAGE` (default `en-IN`; `hi-IN`, `ta-IN`, … or `auto` for language identification) and the agent's voice with `SARVAM_TTS_SPEAKER`.
 
 ```powershell
 copy .env.example .env          # then fill in the keys
@@ -75,7 +79,7 @@ Offline checks (no keys needed): `cd backend; python -m pytest -q`
 
 ## Known limits
 
-- **Cost scales with participants (NFR-3).** One STT stream per track: N speakers = N Deepgram streams. That's the price of exact attribution.
+- **Cost scales with participants (NFR-3).** One STT stream per track: N speakers = N Sarvam realtime sockets. That's the price of exact attribution.
 - **Privacy (NFR-5).** Free-tier Gemini inputs may be used by Google for model improvement. Do not use this for confidential meetings on the free tier.
 - Older detail is compressed lossily into the rolling summary every `SUMMARY_INTERVAL_S` (default 90s). Lower it if Q&A answers feel stale.
 - A client that joins late sees the transcript only from the moment it joined; the agent's context is unaffected.

@@ -70,6 +70,7 @@ def test_stt_session_attributes_every_segment_to_its_track():
         ev(lk_stt.SpeechEventType.INTERIM_TRANSCRIPT, "hello", 0.1, 0.5),
         ev(lk_stt.SpeechEventType.FINAL_TRANSCRIPT, "hello team", 0.1, 0.9),
         ev(lk_stt.SpeechEventType.FINAL_TRANSCRIPT, "   ", 1.0, 1.1),  # empty -> dropped
+        ev(lk_stt.SpeechEventType.INTERIM_TRANSCRIPT, "untimed", 0.0, 0.0),  # Sarvam interims carry no times
     ]
     provider = SimpleNamespace(stream=lambda: FakeStream(events))
 
@@ -82,9 +83,10 @@ def test_stt_session_attributes_every_segment_to_its_track():
         return [s async for s in LiveKitSTTSession(provider, "alice", t0).run(frames())]
 
     out = run(go())
-    assert [s.speaker_id for s in out] == ["alice", "alice"]
-    assert [s.is_final for s in out] == [False, True]
+    assert [s.speaker_id for s in out] == ["alice", "alice", "alice"]
+    assert [s.is_final for s in out] == [False, True, False]
     assert 10.0 <= out[1].start_ts < 10.5 and out[1].text == "hello team"
+    assert out[2].start_ts >= 10.0  # untimed interim lands at "now", not at 00:00
 
 
 # --- FR-4: assembly ordering with overlap ----------------------------------

@@ -4,6 +4,7 @@ One STTSession is bound to exactly one participant's track, so every segment it
 emits is attributed by construction — no diarization anywhere in this path.
 """
 import asyncio
+import os
 import time
 from collections.abc import AsyncIterable, AsyncIterator
 from typing import Protocol
@@ -25,12 +26,20 @@ class STTSession(Protocol):
 
 
 def make_provider() -> stt.STT:
-    # Swap Deepgram for Whisper by returning a different livekit STT here;
-    # e.g. `stt.StreamAdapter(stt=openai.STT(), vad=silero.VAD.load())`.
-    from livekit.plugins import deepgram
+    # Swapping providers is this function only; nothing downstream changes.
+    # e.g. `deepgram.STT(model="nova-3", endpointing_ms=300)`.
+    from livekit.plugins import sarvam
 
-    # 300ms endpointing: the 25ms default fragments sentences into many tiny segments.
-    return deepgram.STT(model="nova-3", endpointing_ms=300, interim_results=True)
+    return sarvam.STTRealtime(
+        language=os.getenv("SARVAM_STT_LANGUAGE", "en-IN"),
+        # Without this, finals come back with start_time 0.0 and every segment
+        # would sort to the same instant — overlap ordering (FR-4) depends on it.
+        return_timestamps=True,
+        # Server-side VAD marks turn ends. "manual" would leave turns open until
+        # we flush, which never happens during ordinary meeting speech.
+        endpointing="vad",
+        sample_rate=16000,
+    )
 
 
 class LiveKitSTTSession:
@@ -43,6 +52,8 @@ class LiveKitSTTSession:
         self._stream: stt.RecognizeStream | None = None
 
     def flush(self) -> None:
+        # Note: with Sarvam under VAD endpointing this flushes audio but does not
+        # force a turn end; the caller's wait-for-final covers that case.
         if self._stream:
             self._stream.flush()
 
@@ -65,12 +76,19 @@ class LiveKitSTTSession:
                 if not ev.alternatives or not ev.alternatives[0].text.strip():
                     continue
                 alt = ev.alternatives[0]
+                is_final = ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+                if alt.start_time or alt.end_time:
+                    start_ts, end_ts = offset + alt.start_time, offset + alt.end_time
+                else:
+                    # Some providers timestamp finals only; interims are display-only,
+                    # so put them at "now" rather than at the start of the meeting.
+                    start_ts = end_ts = time.time() - self._meeting_t0
                 yield TranscriptSegment(
                     speaker_id=self._speaker_id,
                     text=alt.text.strip(),
-                    start_ts=round(offset + alt.start_time, 3),
-                    end_ts=round(offset + alt.end_time, 3),
-                    is_final=ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT,
+                    start_ts=round(start_ts, 3),
+                    end_ts=round(end_ts, 3),
+                    is_final=is_final,
                 )
         finally:
             pump_task.cancel()

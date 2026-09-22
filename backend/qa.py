@@ -6,6 +6,7 @@ press and release, so it is attributed like everything else.
 """
 import asyncio
 import logging
+import os
 from collections.abc import Callable
 
 from livekit import rtc
@@ -32,10 +33,14 @@ SYSTEM = (
 
 
 def make_tts() -> tts.TTS:
-    # Cartesia Sonic streams first audio fast, which is most of the NFR-1 budget.
-    from livekit.plugins import cartesia
+    # Same provider as STT, and Indian-language voices for en-IN meetings.
+    # Swapping is this function only; e.g. `cartesia.TTS()`.
+    from livekit.plugins import sarvam
 
-    return cartesia.TTS()
+    return sarvam.TTS(
+        target_language_code=os.getenv("SARVAM_TTS_LANGUAGE", "en-IN"),
+        speaker=os.getenv("SARVAM_TTS_SPEAKER") or None,  # default: bulbul:v3 "shubh"
+    )
 
 
 class QA:
