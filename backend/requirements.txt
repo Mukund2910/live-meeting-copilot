@@ -4,7 +4,6 @@ livekit-api>=1.0
 fastapi
 uvicorn
 google-genai>=1.0
-groq
 python-dotenv
 pydantic>=2
 pytest

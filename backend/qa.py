@@ -20,9 +20,11 @@ from models import QAEvent, TranscriptSegment
 log = logging.getLogger("lmc.qa")
 
 # How long to wait after release for the STT to finalize the question's last words
-# before falling back to the interim text. Kept short: it is spent inside the
-# question-end -> first-audio latency the demo measures (NFR-1).
-FINAL_WAIT_S = 1.2
+# before falling back to the interim text. Spent inside the measured latency
+# (NFR-1), but worth it: the interim at release can be several words behind, and
+# answering a truncated question is worse than answering half a second later.
+# With SARVAM_VAD_SILENCE_MS=400 the final typically lands well inside this.
+FINAL_WAIT_S = 1.0
 # A final ending this close to the release counts as covering the whole question.
 COVERED_GRACE_S = 0.3
 
@@ -98,7 +100,7 @@ class QA:
             covered = any(
                 s.speaker_id == speaker and s.end_ts >= asked_ts - COVERED_GRACE_S for s in self._asm.after(pressed)
             )
-            if not covered and not self._have_interim(speaker, pressed):
+            if not covered:
                 # Force the provider to finalize now rather than waiting on endpointing.
                 ev = self._finalized[speaker] = asyncio.Event()
                 self._flush_stt(speaker)

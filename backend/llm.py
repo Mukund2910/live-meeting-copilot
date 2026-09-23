@@ -155,65 +155,56 @@ def _gemini(model: str) -> Model:
     from google.genai import types
 
     client = genai.Client()  # reads GEMINI_API_KEY / GOOGLE_API_KEY; SDK retries off by default
-    # Thinking adds seconds of latency and these tasks are recall, not reasoning —
-    # but model generations differ on whether they accept being told to skip it
-    # (Gemini 3.5 rejects thinking_budget=0 with a 400). Learn it per model rather
-    # than keeping a list of model names that would rot.
-    disable_thinking = True
 
-    def config(system: str, json_mode: bool, thinking: bool) -> "types.GenerateContentConfig":
+    # Thinking costs seconds and these tasks are recall, not reasoning — but model
+    # generations disagree on how to turn it down: 2.5/3.1 take thinking_budget=0,
+    # 3.5+ reject that with a 400 and want thinking_level instead. Leaving it on
+    # is not an option (3.5-flash-lite: 1.0s with LOW, 10-20s without). Walk the
+    # ladder once per model and remember, rather than keeping a model-name list
+    # that would rot the way the PRD's model names did.
+    ladder = [
+        lambda: types.ThinkingConfig(thinking_budget=0),
+        lambda: types.ThinkingConfig(thinking_level="LOW"),
+        lambda: None,
+    ]
+    rung = 0
+
+    def config(system: str, json_mode: bool, at: int) -> "types.GenerateContentConfig":
         return types.GenerateContentConfig(
             system_instruction=system or None,
             response_mime_type="application/json" if json_mode else None,
-            thinking_config=types.ThinkingConfig(thinking_budget=0) if thinking else None,
+            thinking_config=ladder[at](),
         )
 
     async def call(system: str, prompt: str, json_mode: bool) -> str:
-        nonlocal disable_thinking
-        try:
-            resp = await client.aio.models.generate_content(
-                model=model, contents=prompt, config=config(system, json_mode, disable_thinking)
-            )
-        except Exception as e:
-            if not (disable_thinking and status_of(e) == 400):
-                raise
-            disable_thinking = False
-            log.info("%s rejected thinking_budget=0; retrying without it", model)
-            resp = await client.aio.models.generate_content(
-                model=model, contents=prompt, config=config(system, json_mode, False)
-            )
-        return resp.text or ""
+        nonlocal rung
+        while True:
+            try:
+                resp = await client.aio.models.generate_content(
+                    model=model, contents=prompt, config=config(system, json_mode, rung)
+                )
+                return resp.text or ""
+            except Exception as e:
+                if status_of(e) != 400 or rung >= len(ladder) - 1:
+                    raise
+                rung += 1
+                log.info("%s rejected thinking config #%d; trying the next one", model, rung - 1)
 
     return Model(model, call)
 
 
-def _groq(model: str) -> Model:
-    from groq import AsyncGroq
-
-    client = AsyncGroq(max_retries=0)  # the chain owns retries, not the SDK
-
-    async def call(system: str, prompt: str, json_mode: bool) -> str:
-        resp = await client.chat.completions.create(
-            model=model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-            response_format={"type": "json_object"} if json_mode else None,
-        )
-        return resp.choices[0].message.content or ""
-
-    return Model(f"groq/{model}", call)
+# Free-tier Gemini models only. Ordered by measured p50 on this project's own
+# Q&A prompt, since a slow link is useless inside the answer deadline:
+#   3.6-flash 1.45s -> 3.5-flash-lite 1.01s -> 3.1-flash-lite 2.67s -> 3.8-flash 3.32s
+# A full flash model leads for answer quality; the rest span three model
+# generations and both flash/flash-lite families, so they draw on separate
+# quota pools and a single model's outage or throttle cannot stall the meeting.
+# Excluded by measurement: 3.5-flash (8-27s), 3.7-flash (503 at the time),
+# and the whole 2.5 family, which Google now limits to prior users — that is
+# exactly how the PRD's gemini-2.5-flash-lite came to 404.
+DEFAULT_MODELS = "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.8-flash"
 
 
 def from_env(on_event: OnEvent = lambda e: None) -> FallbackLLM:
-    # Free-tier models only (CLAUDE.md #6). Names are env-overridable because
-    # Google retires model versions; the chain shape is fixed.
-    models = [
-        _gemini(os.getenv("GEMINI_PRIMARY_MODEL", "gemini-2.5-flash")),
-        # gemini-2.5-flash-lite (the PRD's choice) now 404s for new API keys.
-        # Of the replacements, 3.1-flash-lite measured 4-8s per call against
-        # 3.5-flash-lite's 2-20s, and a fallback that slow would miss the Q&A
-        # deadline — so predictability wins here over being newest.
-        _gemini(os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")),
-    ]
-    if os.getenv("GROQ_API_KEY"):
-        models.append(_groq(os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")))
-    return FallbackLLM(models, on_event)
+    names = [n.strip() for n in os.getenv("GEMINI_MODELS", DEFAULT_MODELS).split(",") if n.strip()]
+    return FallbackLLM([_gemini(n) for n in names], on_event)

@@ -209,15 +209,17 @@ def test_non_retryable_and_invalid_output_cascade_then_fail():
         run(chain.complete("q", validate=parse_wrapup))
 
 
-def test_gemini_retries_without_thinking_config_when_model_rejects_it(monkeypatch):
-    # Gemini 3.5 rejects thinking_budget=0 with a 400; the chain must adapt
-    # rather than losing that model from the chain entirely.
+def test_gemini_walks_the_thinking_config_ladder(monkeypatch):
+    # Gemini 3.5 rejects thinking_budget=0 with a 400 but accepts thinking_level.
+    # Dropping the config altogether would "work" while leaving thinking on, which
+    # measured 10-20s per call — so the ladder must stop at the level rung.
     calls: list = []
 
     class FakeModels:
         async def generate_content(self, *, model, contents, config):
-            calls.append(config.thinking_config)
-            if config.thinking_config is not None:
+            tc = config.thinking_config
+            calls.append(tc)
+            if tc is not None and tc.thinking_budget is not None:
                 raise HTTPError(400, "Request contains an invalid argument.")
             return SimpleNamespace(text="hi")
 
@@ -231,9 +233,21 @@ def test_gemini_retries_without_thinking_config_when_model_rejects_it(monkeypatc
     monkeypatch.setattr(genai, "Client", FakeClient)
     m = llm._gemini("gemini-3.5-flash-lite")
     assert run(m.call("sys", "prompt", False)) == "hi"
-    assert len(calls) == 2 and calls[0] is not None and calls[1] is None
-    run(m.call("sys", "prompt", False))  # remembers, does not retry again
-    assert len(calls) == 3
+    assert len(calls) == 2
+    assert calls[0].thinking_budget == 0  # tried the 2.5-style knob first
+    assert calls[1].thinking_level == "LOW"  # settled on the 3.5-style one
+    run(m.call("sys", "prompt", False))  # remembers the working rung
+    assert len(calls) == 3 and calls[2].thinking_level == "LOW"
+
+
+def test_default_chain_is_four_distinct_gemini_models(monkeypatch):
+    monkeypatch.delenv("GEMINI_MODELS", raising=False)
+    monkeypatch.setattr(llm, "_gemini", lambda name: Model(name, None))
+    names = [m.name for m in llm.from_env().models]
+    assert len(names) == len(set(names)) == 4
+    assert all(n.startswith("gemini-") for n in names)
+    monkeypatch.setenv("GEMINI_MODELS", "gemini-a, gemini-b")
+    assert [m.name for m in llm.from_env().models] == ["gemini-a", "gemini-b"]
 
 
 def test_gives_up_when_everything_cools_past_deadline():

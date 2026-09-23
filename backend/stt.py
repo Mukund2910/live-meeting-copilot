@@ -38,6 +38,11 @@ def make_provider() -> stt.STT:
         # Server-side VAD marks turn ends. "manual" would leave turns open until
         # we flush, which never happens during ordinary meeting speech.
         endpointing="vad",
+        # Measured: the final lands 1.87s after speech ends at the default, 0.82s
+        # at 400ms, 0.58s at 200ms. A question cannot be answered before its final
+        # arrives, so this is latency (FR-12) — but going much lower starts
+        # splitting ordinary sentences at mid-thought pauses.
+        vad_min_silence_ms=int(os.getenv("SARVAM_VAD_SILENCE_MS", "400")),
         sample_rate=16000,
     )
 
