@@ -26,24 +26,33 @@ class STTSession(Protocol):
 
 
 def make_provider() -> stt.STT:
-    # Swapping providers is this function only; nothing downstream changes.
-    # e.g. `deepgram.STT(model="nova-3", endpointing_ms=300)`.
-    from livekit.plugins import sarvam
+    """The one place the STT provider is chosen; nothing downstream changes."""
+    if os.getenv("STT_PROVIDER", "deepgram").lower() == "sarvam":
+        from livekit.plugins import sarvam
 
-    return sarvam.STTRealtime(
-        language=os.getenv("SARVAM_STT_LANGUAGE", "en-IN"),
-        # Without this, finals come back with start_time 0.0 and every segment
-        # would sort to the same instant — overlap ordering (FR-4) depends on it.
-        return_timestamps=True,
-        # Server-side VAD marks turn ends. "manual" would leave turns open until
-        # we flush, which never happens during ordinary meeting speech.
-        endpointing="vad",
-        # Measured: the final lands 1.87s after speech ends at the default, 0.82s
-        # at 400ms, 0.58s at 200ms. A question cannot be answered before its final
-        # arrives, so this is latency (FR-12) — but going much lower starts
-        # splitting ordinary sentences at mid-thought pauses.
-        vad_min_silence_ms=int(os.getenv("SARVAM_VAD_SILENCE_MS", "400")),
-        sample_rate=16000,
+        return sarvam.STTRealtime(
+            language=os.getenv("SARVAM_STT_LANGUAGE", "en-IN"),
+            # Sarvam sends no per-segment start times; this at least gets the end
+            # times, and run() below recovers the start from the VAD mark.
+            return_timestamps=True,
+            # "manual" endpointing would leave turns open until we flush, which
+            # never happens during ordinary meeting speech.
+            endpointing="vad",
+            # Measured: final lands 1.87s after speech ends at the default, 0.82s
+            # at 400ms. A question can't be answered before its final arrives.
+            vad_min_silence_ms=int(os.getenv("SARVAM_VAD_SILENCE_MS", "400")),
+            sample_rate=16000,
+        )
+
+    from livekit.plugins import deepgram
+
+    return deepgram.STT(
+        model=os.getenv("DEEPGRAM_MODEL", "nova-3"),
+        language=os.getenv("DEEPGRAM_LANGUAGE", "en"),
+        # 300ms: the plugin's 25ms default chops sentences into many tiny
+        # segments, which makes the transcript noisy and the summaries repetitive.
+        endpointing_ms=int(os.getenv("DEEPGRAM_ENDPOINTING_MS", "300")),
+        interim_results=True,
     )
 
 

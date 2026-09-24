@@ -37,14 +37,19 @@ SYSTEM = (
 
 
 def make_tts() -> tts.TTS:
-    # Same provider as STT, and Indian-language voices for en-IN meetings.
-    # Swapping is this function only; e.g. `cartesia.TTS()`.
-    from livekit.plugins import sarvam
+    """The one place the TTS provider is chosen; nothing downstream changes."""
+    if os.getenv("TTS_PROVIDER", "cartesia").lower() == "sarvam":
+        from livekit.plugins import sarvam
 
-    return sarvam.TTS(
-        target_language_code=os.getenv("SARVAM_TTS_LANGUAGE", "en-IN"),
-        speaker=os.getenv("SARVAM_TTS_SPEAKER") or None,  # default: bulbul:v3 "shubh"
-    )
+        return sarvam.TTS(
+            target_language_code=os.getenv("SARVAM_TTS_LANGUAGE", "en-IN"),
+            speaker=os.getenv("SARVAM_TTS_SPEAKER") or None,  # default: bulbul:v3 "shubh"
+        )
+
+    from livekit.plugins import cartesia
+
+    # Sonic streams first audio fast, which is most of the NFR-1 budget.
+    return cartesia.TTS(voice=os.getenv("CARTESIA_VOICE") or cartesia.tts.TTSDefaultVoiceId)
 
 
 class QA:

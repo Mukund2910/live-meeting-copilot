@@ -1,5 +1,5 @@
-livekit-agents~=1.8
-livekit-plugins-sarvam~=1.8
+livekit-agents[deepgram,cartesia]~=1.8
+livekit-plugins-sarvam~=1.8  # only needed for STT_PROVIDER/TTS_PROVIDER=sarvam
 livekit-api>=1.0
 fastapi
 uvicorn

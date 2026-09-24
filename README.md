@@ -38,20 +38,20 @@ This supersedes the model list in `docs/PRD.md` / `docs/ARCHITECTURE.md`, which 
 
 ## Stack
 
-LiveKit (+ Agents SDK) · Sarvam streaming STT + TTS · Gemini 3.x Flash / Flash-Lite chain · Python 3.11.5 (FastAPI + asyncio) · React + LiveKit JS.
+LiveKit (+ Agents SDK) · Deepgram streaming STT · Cartesia TTS · Gemini 3.x Flash / Flash-Lite chain · Python 3.11.5 (FastAPI + asyncio) · React + LiveKit JS.
 
-STT and TTS both come from Sarvam (`saaras:v3-realtime` / `bulbul:v3`), chosen for Indian-language and Indian-English meetings. Each sits behind one factory function — `make_provider()` in `backend/stt.py` and `make_tts()` in `backend/qa.py` — so switching back to Deepgram/Cartesia is a one-line change in each.
+STT is Deepgram `nova-3`, TTS is Cartesia `sonic`, as named in the PRD. Each is chosen in one factory function — `make_provider()` in `backend/stt.py`, `make_tts()` in `backend/qa.py` — and **Sarvam is available for both** via `STT_PROVIDER=sarvam` / `TTS_PROVIDER=sarvam`, so the two stacks can be compared on the same meeting without touching code. See [Choosing STT/TTS](#choosing-sttts).
 
 ## Layout
 
 | File | Requirement |
 |------|-------------|
 | `backend/agent.py` | FR-1, FR-2 — joins the room, one STT task per human audio track, data-channel wiring |
-| `backend/stt.py` | FR-3 — `STTSession` interface; Sarvam realtime STT behind it |
+| `backend/stt.py` | FR-3 — `STTSession` interface; Deepgram (or Sarvam) behind it |
 | `backend/assembly.py` | FR-4 — single writer of the ordered transcript |
 | `backend/context.py` | FR-6 — debounced rolling summarizer, bounded `RollingContext` |
 | `backend/llm.py` | FR-7, FR-11 — fallback chain, adaptive backoff, simulated 429 |
-| `backend/qa.py` | FR-8, FR-9, FR-12 — push-to-ask, Sarvam TTS, latency logging |
+| `backend/qa.py` | FR-8, FR-9, FR-12 — push-to-ask, Cartesia (or Sarvam) TTS, latency logging |
 | `backend/wrapup.py` | FR-10 — JSON-validated summary, decisions, action items |
 | `backend/server.py` | token endpoint for the client |
 | `backend/models.py` | data shapes from ARCHITECTURE §3 |
@@ -59,9 +59,7 @@ STT and TTS both come from Sarvam (`saaras:v3-realtime` / `bulbul:v3`), chosen f
 
 ## Setup (Windows, Miniconda)
 
-You need free accounts/keys for: **LiveKit Cloud** (or a local `livekit-server --dev`), **Sarvam** (one key covers STT and TTS), and **Gemini** (AI Studio).
-
-Set the meeting language with `SARVAM_STT_LANGUAGE` / `SARVAM_TTS_LANGUAGE` (default `en-IN`; `hi-IN`, `ta-IN`, … or `auto` for language identification) and the agent's voice with `SARVAM_TTS_SPEAKER`.
+You need keys for: **LiveKit Cloud** (or a local `livekit-server --dev`), **Deepgram** (trial credits), **Cartesia** (free tier), and **Gemini** (AI Studio free tier). A **Sarvam** key replaces Deepgram+Cartesia if you switch providers.
 
 ```powershell
 copy .env.example .env          # then fill in the keys
@@ -84,7 +82,7 @@ cd backend; uvicorn server:app --port 8000
 cd frontend; npm run dev        # open http://localhost:5173
 ```
 
-`PYTHONUTF8=1` matters on Windows: Sarvam returns `₹` and Indian-language text, and the default cp1252 console throws on those when logging transcripts.
+`PYTHONUTF8=1` matters on Windows: transcripts can contain `₹` or Indian-language text, and the default cp1252 console throws on those when logging.
 
 Open the client in 2–3 browser windows (or devices), join the **same room** with **different names**. Use headphones so one speaker's mic doesn't pick up another's audio.
 
@@ -100,7 +98,7 @@ Offline checks (no keys needed): `cd backend; python -m pytest -q` (15 checks)
 
 ### Measured on a real run
 
-Against LiveKit Cloud with real Sarvam STT/TTS and the Gemini chain, two speakers with deliberately overlapping speech:
+Against LiveKit Cloud with the Gemini chain and **Sarvam** STT/TTS (the numbers predate the switch to Deepgram/Cartesia, which is not yet measured — see below), two speakers with deliberately overlapping speech:
 
 | | |
 |---|---|
@@ -109,6 +107,21 @@ Against LiveKit Cloud with real Sarvam STT/TTS and the Gemini chain, two speaker
 | Wrap-up | decisions plus `Priya → vendor report by Friday`, `Alice → approve budget Monday` |
 | Fallback chain | a **real** free-tier 429 (28s retry hint) was absorbed mid-run: backed off, cascaded to the fallback model, wrap-up still produced |
 
+## Choosing STT/TTS
+
+Both stacks work behind the same interface. Which to run depends on the meeting, not the code.
+
+| | **Deepgram + Cartesia** (default) | **Sarvam** |
+|---|---|---|
+| Timestamps | word-level (`aligned_transcript='word'`) — overlap ordering (FR-4) is exact | none per segment; start is inferred from the VAD speech-start mark |
+| Forcing a final on push-to-ask | `flush()` sends `Finalize`, so the question's final arrives at once | flush does not end a turn under VAD; release waits ~0.8s or answers from interim |
+| Indian English / Hindi / code-mixed | weaker; `en-IN` needs nova-2 | built for it — transcribed "₹5 lakh" correctly in testing, 11 Indian languages, Indian-accent voices |
+| Keys / vendors | two | one |
+| Cost shape | trial credits, then paid | free tier |
+| Verified here | **not yet** — no key available at build time | end-to-end, repeatedly |
+
+**Recommendation:** run **Deepgram + Cartesia** if the meeting is mostly English. The two things this project is judged on — correct ordering of overlapping speech, and question-to-answer latency — are precisely where Deepgram's word timestamps and instant `Finalize` beat the workarounds Sarvam needs. It also matches `docs/PRD.md`, so no spec drift. Switch to **Sarvam** (`STT_PROVIDER=sarvam TTS_PROVIDER=sarvam`) if the meeting will be Hindi or code-mixed Indian English, where recognition accuracy dominates every other consideration — a stack that mis-transcribes the content answers the wrong question quickly.
+
 ## Known limits
 
 - **Cost scales with participants (NFR-3).** One STT stream per track: N speakers = N Sarvam realtime sockets. That's the price of exact attribution.
@@ -116,7 +129,8 @@ Against LiveKit Cloud with real Sarvam STT/TTS and the Gemini chain, two speaker
 - Older detail is compressed lossily into the rolling summary every `SUMMARY_INTERVAL_S` (default 90s). Lower it if Q&A answers feel stale.
 - A client that joins late sees the transcript only from the moment it joined; the agent's context is unaffected.
 - Push-to-ask only; no wake phrase (ARCHITECTURE §7 — add if time allows).
-- **Sarvam sends no per-segment start times**, so an utterance's start is taken from its VAD start-of-speech mark (`backend/stt.py`). Ordering across speakers depends on this; a provider that supplies real timestamps (Deepgram) is used directly.
-- **Turn-end detection is the latency floor for Q&A.** Sarvam commits a final 1.87s after speech ends by default, 0.82s at `SARVAM_VAD_SILENCE_MS=400` (the default here). Release waits up to 1.0s for that final and otherwise answers from the streamed interim, which is usually one word short of complete ("…for the website" for "…for the website project?"). Both observed runs still answered correctly. Lowering the setting further speeds this up but starts splitting ordinary sentences at mid-thought pauses.
+- **Sarvam sends no per-segment start times**, so on that path an utterance's start is taken from its VAD start-of-speech mark (`backend/stt.py`). Deepgram's word-level timestamps are used directly, which makes overlap ordering exact rather than inferred.
+- **The Deepgram/Cartesia path is unverified.** Everything measured below the "real run" heading used Sarvam; no Deepgram or Cartesia key was available at build time. The wiring is the same code path the Sarvam runs exercised, but latency and accuracy on this stack are unmeasured.
+- **Turn-end detection is the latency floor for Q&A.** Release waits up to `FINAL_WAIT_S` (1.0s) for the question's final transcript, then falls back to the streamed interim. With Sarvam that wait is usually spent in full (final at 0.82s after speech ends with `SARVAM_VAD_SILENCE_MS=400`, 1.87s at its default) and the interim fallback can be one word short. With Deepgram, `flush()` forces the final immediately, so this wait should mostly disappear — worth re-measuring.
 - Next latency win, if needed: stream the LLM answer sentence-by-sentence into the TTS instead of waiting for the full completion (~1s).
 - Stretch goals FR-13/14/15 are not built.
