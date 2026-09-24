@@ -21,6 +21,8 @@ log = logging.getLogger("lmc.llm")
 BACKOFF_BASE_S = 1.0
 BACKOFF_CAP_S = 60.0
 CALL_TIMEOUT_S = 30.0
+# Below this there is no point starting a call, and no point cutting one short.
+MIN_ATTEMPT_S = 3.0
 
 Call = Callable[[str, str, bool], Awaitable[str]]  # (system, prompt, json_mode) -> text
 OnEvent = Callable[[dict], None]
@@ -118,8 +120,14 @@ class FallbackLLM:
                     if self._simulate:
                         self._simulate -= 1
                         raise SimulatedRateLimit("simulated 429 (FR-11 demo)")
-                    remaining = max(give_up_at - time.monotonic(), 1.0)
-                    allotted = min(CALL_TIMEOUT_S, remaining)
+                    remaining = give_up_at - time.monotonic()
+                    if remaining < MIN_ATTEMPT_S:
+                        raise AllModelsFailed(f"deadline of {deadline_s:.0f}s exhausted before {m.name} could be tried")
+                    # Share what's left between the models still worth trying, so one
+                    # slow model cannot eat the whole budget and leave the fallbacks a
+                    # window too small to answer in — which defeats the point of a chain.
+                    untried = max(len([x for x in self.models if x.name not in dead]), 1)
+                    allotted = min(CALL_TIMEOUT_S, max(remaining / untried, MIN_ATTEMPT_S), remaining)
                     text = await asyncio.wait_for(m.call(system, prompt, json_mode), allotted)
                     if validate:
                         validate(text)

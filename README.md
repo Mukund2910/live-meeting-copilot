@@ -38,20 +38,20 @@ This supersedes the model list in `docs/PRD.md` / `docs/ARCHITECTURE.md`, which 
 
 ## Stack
 
-LiveKit (+ Agents SDK) · Deepgram streaming STT · Cartesia TTS · Gemini 3.x Flash / Flash-Lite chain · Python 3.11.5 (FastAPI + asyncio) · React + LiveKit JS.
+LiveKit (+ Agents SDK) · Sarvam streaming STT + TTS (code-mix) · Gemini 3.x Flash / Flash-Lite chain · Python 3.11.5 (FastAPI + asyncio) · React + LiveKit JS.
 
-STT is Deepgram `nova-3`, TTS is Cartesia `sonic`, as named in the PRD. Each is chosen in one factory function — `make_provider()` in `backend/stt.py`, `make_tts()` in `backend/qa.py` — and **Sarvam is available for both** via `STT_PROVIDER=sarvam` / `TTS_PROVIDER=sarvam`, so the two stacks can be compared on the same meeting without touching code. See [Choosing STT/TTS](#choosing-sttts).
+STT and TTS are Sarvam, configured for **Hindi-English code-mixed** meetings (`language=auto`, `mode=codemix`). Each is chosen in one factory function — `make_provider()` in `backend/stt.py`, `make_tts()` in `backend/qa.py` — and Deepgram + Cartesia remain one env var away (`STT_PROVIDER=deepgram`, `TTS_PROVIDER=cartesia`) for all-English meetings. See [Choosing STT/TTS](#choosing-sttts).
 
 ## Layout
 
 | File | Requirement |
 |------|-------------|
 | `backend/agent.py` | FR-1, FR-2 — joins the room, one STT task per human audio track, data-channel wiring |
-| `backend/stt.py` | FR-3 — `STTSession` interface; Deepgram (or Sarvam) behind it |
+| `backend/stt.py` | FR-3 — `STTSession` interface; Sarvam (or Deepgram) behind it |
 | `backend/assembly.py` | FR-4 — single writer of the ordered transcript |
 | `backend/context.py` | FR-6 — debounced rolling summarizer, bounded `RollingContext` |
 | `backend/llm.py` | FR-7, FR-11 — fallback chain, adaptive backoff, simulated 429 |
-| `backend/qa.py` | FR-8, FR-9, FR-12 — push-to-ask, Cartesia (or Sarvam) TTS, latency logging |
+| `backend/qa.py` | FR-8, FR-9, FR-12 — push-to-ask, Sarvam (or Cartesia) TTS, latency logging |
 | `backend/wrapup.py` | FR-10 — JSON-validated summary, decisions, action items |
 | `backend/server.py` | token endpoint for the client |
 | `backend/models.py` | data shapes from ARCHITECTURE §3 |
@@ -59,7 +59,7 @@ STT is Deepgram `nova-3`, TTS is Cartesia `sonic`, as named in the PRD. Each is 
 
 ## Setup (Windows, Miniconda)
 
-You need keys for: **LiveKit Cloud** (or a local `livekit-server --dev`), **Deepgram** (trial credits), **Cartesia** (free tier), and **Gemini** (AI Studio free tier). A **Sarvam** key replaces Deepgram+Cartesia if you switch providers.
+You need keys for: **LiveKit Cloud** (or a local `livekit-server --dev`), **Sarvam** (one key covers STT and TTS), and **Gemini** (AI Studio free tier). **Deepgram** and **Cartesia** keys are only needed if you switch providers.
 
 ```powershell
 copy .env.example .env          # then fill in the keys
@@ -98,7 +98,7 @@ Offline checks (no keys needed): `cd backend; python -m pytest -q` (15 checks)
 
 ### Measured on a real run
 
-Against LiveKit Cloud with the Gemini chain and **Sarvam** STT/TTS (the numbers predate the switch to Deepgram/Cartesia, which is not yet measured — see below), two speakers with deliberately overlapping speech:
+Against LiveKit Cloud with Sarvam STT/TTS and the Gemini chain, two speakers with deliberately overlapping speech:
 
 | | |
 |---|---|
@@ -106,6 +106,7 @@ Against LiveKit Cloud with the Gemini chain and **Sarvam** STT/TTS (the numbers 
 | Attribution across overlap | correct — each speaker's line under their own name |
 | Wrap-up | decisions plus `Priya → vendor report by Friday`, `Alice → approve budget Monday` |
 | Fallback chain | a **real** free-tier 429 (28s retry hint) was absorbed mid-run: backed off, cascaded to the fallback model, wrap-up still produced |
+| Hindi-English run | `वेबसाइट प्रोजेक्ट का बजट कितना है?` answered aloud as `नए वेबसाइट प्रोजेक्ट का बजट ₹5,00,000 है…` in **4.46s**, while the primary was rate-limited and the chain cascaded |
 
 ## Choosing STT/TTS
 
@@ -120,7 +121,19 @@ Both stacks work behind the same interface. Which to run depends on the meeting,
 | Cost shape | trial credits, then paid | free tier |
 | Verified here | **not yet** — no key available at build time | end-to-end, repeatedly |
 
-**Recommendation:** run **Deepgram + Cartesia** if the meeting is mostly English. The two things this project is judged on — correct ordering of overlapping speech, and question-to-answer latency — are precisely where Deepgram's word timestamps and instant `Finalize` beat the workarounds Sarvam needs. It also matches `docs/PRD.md`, so no spec drift. Switch to **Sarvam** (`STT_PROVIDER=sarvam TTS_PROVIDER=sarvam`) if the meeting will be Hindi or code-mixed Indian English, where recognition accuracy dominates every other consideration — a stack that mis-transcribes the content answers the wrong question quickly.
+**This project runs Sarvam**, because its meetings are Hindi-English code-mixed, where recognition accuracy dominates everything else — a stack that mis-transcribes the content just answers the wrong question quickly. Switch to **Deepgram + Cartesia** (`STT_PROVIDER=deepgram TTS_PROVIDER=cartesia`) for an all-English meeting, where word-level timestamps and instant `Finalize` make ordering exact and questions resolve without a wait.
+
+### Code-mix settings, measured
+
+Spoken: *"Toh chalo budget se start karte hain. Naye website project ka budget five lakh rupees hai."*
+
+| setting | transcript |
+|---|---|
+| `language=auto, mode=transcribe` | `To chalo budget se start karte hain` — Hindi romanised |
+| `language=hi-IN, mode=transcribe` | `तो चलो बजट से स्टार्ट करते हैं` — English pushed into Devanagari |
+| **`language=auto, mode=codemix`** (default) | `तो चलो budget से start करते हैं` — each language in its own script |
+
+`auto` + `codemix` also leaves an all-English speaker untouched (`"Let's start with the budget…"`), so mixed rooms don't degrade for English-only participants. TTS uses `hi-IN`, which a round-trip through STT showed reads Devanagari *and* Roman Hindi correctly; `en-IN` would not. Q&A answers in whatever language the question was asked in, so participants hear their own.
 
 ## Known limits
 
@@ -130,7 +143,8 @@ Both stacks work behind the same interface. Which to run depends on the meeting,
 - A client that joins late sees the transcript only from the moment it joined; the agent's context is unaffected.
 - Push-to-ask only; no wake phrase (ARCHITECTURE §7 — add if time allows).
 - **Sarvam sends no per-segment start times**, so on that path an utterance's start is taken from its VAD start-of-speech mark (`backend/stt.py`). Deepgram's word-level timestamps are used directly, which makes overlap ordering exact rather than inferred.
-- **The Deepgram/Cartesia path is unverified.** Everything measured below the "real run" heading used Sarvam; no Deepgram or Cartesia key was available at build time. The wiring is the same code path the Sarvam runs exercised, but latency and accuracy on this stack are unmeasured.
-- **Turn-end detection is the latency floor for Q&A.** Release waits up to `FINAL_WAIT_S` (1.0s) for the question's final transcript, then falls back to the streamed interim. With Sarvam that wait is usually spent in full (final at 0.82s after speech ends with `SARVAM_VAD_SILENCE_MS=400`, 1.87s at its default) and the interim fallback can be one word short. With Deepgram, `flush()` forces the final immediately, so this wait should mostly disappear — worth re-measuring.
+- **The Deepgram/Cartesia path is unverified.** No key was available at build time, so that branch has been constructed but never run. The Sarvam path is the measured one.
+- **Turn-end detection is the latency floor for Q&A.** Release waits up to `QA_FINAL_WAIT_S` (2.0s) for the question's final transcript before falling back to the streamed interim. That wait matters more on code-mixed speech than in English: an interim read `Websit` where the final read `वेबसाइट प्रोजेक्ट का बजट कितना है?`. `SARVAM_VAD_SILENCE_MS=400` already pulls the final in from 1.87s to 0.82s after speech ends; lower still starts splitting sentences at mid-thought pauses.
+- The rolling summary comes back in the meeting's own language (Hinglish) while the wrap-up JSON comes back in English. Both are the model's choice, not enforced — pin either in the prompts in `backend/context.py` / `backend/wrapup.py` if you want them consistent.
 - Next latency win, if needed: stream the LLM answer sentence-by-sentence into the TTS instead of waiting for the full completion (~1s).
 - Stretch goals FR-13/14/15 are not built.

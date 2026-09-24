@@ -250,6 +250,24 @@ def test_default_chain_is_four_distinct_gemini_models(monkeypatch):
     assert [m.name for m in llm.from_env().models] == ["gemini-a", "gemini-b"]
 
 
+def test_one_slow_model_cannot_eat_the_whole_deadline():
+    # A model that hangs must not starve the rest of the chain: observed live as
+    # a 20s stall on the primary, after which every fallback got a 1s window,
+    # failed instantly, and the question went unanswered.
+    async def slow(system: str, prompt: str, json_mode: bool) -> str:
+        await asyncio.sleep(30)
+        return "too late"
+
+    async def fast(system: str, prompt: str, json_mode: bool) -> str:
+        return "answered"
+
+    events: list = []
+    chain = FallbackLLM([Model("slow", slow), Model("fast", fast)], events.append)
+    text, used = run(chain.complete("q", deadline_s=12))
+    assert (text, used) == ("answered", "fast")
+    assert any(e["kind"] == "deadline" and e["model"] == "slow" for e in events)
+
+
 def test_gives_up_when_everything_cools_past_deadline():
     chain = make_chain({"flash": [HTTPError(429, "'retryDelay': '600s'")]}, [])
     with pytest.raises(AllModelsFailed):

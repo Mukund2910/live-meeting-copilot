@@ -27,11 +27,17 @@ class STTSession(Protocol):
 
 def make_provider() -> stt.STT:
     """The one place the STT provider is chosen; nothing downstream changes."""
-    if os.getenv("STT_PROVIDER", "deepgram").lower() == "sarvam":
+    if os.getenv("STT_PROVIDER", "sarvam").lower() == "sarvam":
         from livekit.plugins import sarvam
 
         return sarvam.STTRealtime(
-            language=os.getenv("SARVAM_STT_LANGUAGE", "en-IN"),
+            # Tested on Hindi-English speech: "auto" + "codemix" renders Hindi in
+            # Devanagari and English words in Latin ("तो चलो budget से start करते हैं"),
+            # and leaves an all-English speaker's line untouched. "transcribe"
+            # romanises the Hindi instead; language="hi-IN" pushes English words
+            # into Devanagari ("बजट से स्टार्ट").
+            language=os.getenv("SARVAM_STT_LANGUAGE", "auto"),
+            mode=os.getenv("SARVAM_STT_MODE", "codemix"),
             # Sarvam sends no per-segment start times; this at least gets the end
             # times, and run() below recovers the start from the VAD mark.
             return_timestamps=True,

@@ -21,28 +21,33 @@ log = logging.getLogger("lmc.qa")
 
 # How long to wait after release for the STT to finalize the question's last words
 # before falling back to the interim text. Spent inside the measured latency
-# (NFR-1), but worth it: the interim at release can be several words behind, and
-# answering a truncated question is worse than answering half a second later.
-# With SARVAM_VAD_SILENCE_MS=400 the final typically lands well inside this.
-FINAL_WAIT_S = 1.0
+# (NFR-1), but worth it: on code-mixed speech the interim at release read
+# "Websit" where the final read "वेबसाइट प्रोजेक्ट का बजट कितना है?" — answering a
+# truncated question fast is worse than answering the real one a second later.
+FINAL_WAIT_S = float(os.getenv("QA_FINAL_WAIT_S", "2.0"))
 # A final ending this close to the release counts as covering the whole question.
 COVERED_GRACE_S = 0.3
 
 SYSTEM = (
     "You are a meeting co-pilot answering a participant's spoken question during a "
     "live meeting. Answer only from the meeting context provided. If the context "
-    "does not contain the answer, say so briefly. Your answer will be spoken aloud: "
-    "at most three short sentences, no markdown, no lists."
+    "does not contain the answer, say so briefly. Answer in the same language and "
+    "script the question was asked in, so it is spoken back the way the meeting is "
+    "being held. Your answer will be spoken aloud: at most three short sentences, "
+    "no markdown, no lists."
 )
 
 
 def make_tts() -> tts.TTS:
     """The one place the TTS provider is chosen; nothing downstream changes."""
-    if os.getenv("TTS_PROVIDER", "cartesia").lower() == "sarvam":
+    if os.getenv("TTS_PROVIDER", "sarvam").lower() == "sarvam":
         from livekit.plugins import sarvam
 
         return sarvam.TTS(
-            target_language_code=os.getenv("SARVAM_TTS_LANGUAGE", "en-IN"),
+            # hi-IN reads both scripts correctly — a round-trip through STT came
+            # back intact for Devanagari-mixed and Roman Hinglish answers alike —
+            # so it covers whichever the model replies in. en-IN would not.
+            target_language_code=os.getenv("SARVAM_TTS_LANGUAGE", "hi-IN"),
             speaker=os.getenv("SARVAM_TTS_SPEAKER") or None,  # default: bulbul:v3 "shubh"
         )
 
