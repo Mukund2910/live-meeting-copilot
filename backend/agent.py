@@ -11,14 +11,18 @@ from dotenv import load_dotenv
 from livekit import rtc
 from livekit.agents import AgentServer, AutoSubscribe, JobContext, cli
 
-import llm as llm_mod
-from assembly import Assembly
-from context import RollingSummarizer
-from qa import QA, make_tts
-from stt import LiveKitSTTSession, make_provider
-from wrapup import wrap_up
-
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
+
+# Imported after load_dotenv, not before: stt and qa pick their provider plugin at
+# import time (plugins must register on the main thread), and that choice reads
+# STT_PROVIDER / TTS_PROVIDER from the .env loaded just above.
+import llm as llm_mod  # noqa: E402
+from assembly import Assembly  # noqa: E402
+from context import RollingSummarizer  # noqa: E402
+from qa import QA, make_tts  # noqa: E402
+from stt import LiveKitSTTSession, make_provider  # noqa: E402
+from wrapup import wrap_up  # noqa: E402
+
 log = logging.getLogger("lmc.agent")
 
 TOPIC = "lmc"  # data-channel topic shared with the React client

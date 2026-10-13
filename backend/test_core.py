@@ -75,6 +75,25 @@ class FakeStream:
             yield ev
 
 
+def test_provider_plugins_are_imported_at_module_scope():
+    """A lazy plugin import inside make_provider()/make_tts() crashes every job.
+
+    Plugin modules register themselves with livekit.agents on import, and
+    registration raises off the main thread — which is where the job entrypoint
+    runs. So the import has to happen while the module is imported, not when the
+    factory is called. This asserts the import already happened, without needing
+    a provider key to build anything.
+    """
+    import sys
+
+    import qa
+    import stt
+
+    for mod, flag in ((stt, "STT_PROVIDER"), (qa, "TTS_PROVIDER")):
+        plugin = "sarvam" if mod.SARVAM else {"STT_PROVIDER": "deepgram", "TTS_PROVIDER": "cartesia"}[flag]
+        assert f"livekit.plugins.{plugin}" in sys.modules, f"{mod.__name__} imports its plugin lazily"
+
+
 def test_stt_session_attributes_every_segment_to_its_track():
     def ev(kind, text, s, e):
         return lk_stt.SpeechEvent(type=kind, alternatives=[lk_stt.SpeechData(language="en", text=text, start_time=s, end_time=e)])

@@ -14,6 +14,17 @@ from livekit.agents import stt
 
 from models import TranscriptSegment
 
+# Plugin modules register themselves with livekit.agents when they are imported,
+# and registration is rejected off the main thread. The job entrypoint runs on a
+# worker thread, so importing a plugin inside make_provider() crashes the job the
+# moment a room is dispatched. Import at module scope instead: that happens on the
+# main thread while the worker starts, long before any job exists.
+SARVAM = os.getenv("STT_PROVIDER", "sarvam").lower() == "sarvam"
+if SARVAM:
+    from livekit.plugins import sarvam
+else:
+    from livekit.plugins import deepgram
+
 
 class STTSession(Protocol):
     """Swappable STT boundary. Callers never see the provider."""
@@ -27,9 +38,7 @@ class STTSession(Protocol):
 
 def make_provider() -> stt.STT:
     """The one place the STT provider is chosen; nothing downstream changes."""
-    if os.getenv("STT_PROVIDER", "sarvam").lower() == "sarvam":
-        from livekit.plugins import sarvam
-
+    if SARVAM:
         return sarvam.STTRealtime(
             # Tested on Hindi-English speech: "auto" + "codemix" renders Hindi in
             # Devanagari and English words in Latin ("तो चलो budget से start करते हैं"),
@@ -49,8 +58,6 @@ def make_provider() -> stt.STT:
             vad_min_silence_ms=int(os.getenv("SARVAM_VAD_SILENCE_MS", "400")),
             sample_rate=16000,
         )
-
-    from livekit.plugins import deepgram
 
     return deepgram.STT(
         model=os.getenv("DEEPGRAM_MODEL", "nova-3"),

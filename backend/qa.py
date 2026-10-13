@@ -19,6 +19,14 @@ from models import QAEvent, TranscriptSegment
 
 log = logging.getLogger("lmc.qa")
 
+# Imported at module scope for the same reason as in stt.py: plugin registration
+# must happen on the main thread, and make_tts() is called from the job entrypoint.
+SARVAM = os.getenv("TTS_PROVIDER", "sarvam").lower() == "sarvam"
+if SARVAM:
+    from livekit.plugins import sarvam
+else:
+    from livekit.plugins import cartesia
+
 # How long to wait after release for the STT to finalize the question's last words
 # before falling back to the interim text. Spent inside the measured latency
 # (NFR-1), but worth it: on code-mixed speech the interim at release read
@@ -40,9 +48,7 @@ SYSTEM = (
 
 def make_tts() -> tts.TTS:
     """The one place the TTS provider is chosen; nothing downstream changes."""
-    if os.getenv("TTS_PROVIDER", "sarvam").lower() == "sarvam":
-        from livekit.plugins import sarvam
-
+    if SARVAM:
         return sarvam.TTS(
             # hi-IN reads both scripts correctly — a round-trip through STT came
             # back intact for Devanagari-mixed and Roman Hinglish answers alike —
@@ -50,8 +56,6 @@ def make_tts() -> tts.TTS:
             target_language_code=os.getenv("SARVAM_TTS_LANGUAGE", "hi-IN"),
             speaker=os.getenv("SARVAM_TTS_SPEAKER") or None,  # default: bulbul:v3 "shubh"
         )
-
-    from livekit.plugins import cartesia
 
     # Sonic streams first audio fast, which is most of the NFR-1 budget.
     return cartesia.TTS(voice=os.getenv("CARTESIA_VOICE") or cartesia.tts.TTSDefaultVoiceId)

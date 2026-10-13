@@ -59,7 +59,7 @@ Select-String -Path frontend/vite.config.js -Pattern "host: true", "allowedHosts
 cd backend; python -m pytest -q; cd ..
 ```
 
-✅ `16 passed`.
+✅ `17 passed`.
 
 ---
 
