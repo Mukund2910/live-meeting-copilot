@@ -171,8 +171,12 @@ Open the `https://….trycloudflare.com` URL in your own browser.
 2. Click **End meeting**. ✅ a summary, decisions and `owner: task` action items render in the wrap-up panel
    — one sentence of your own speech is enough content for it to produce something. ❌ `wrapup_error` → the
    whole chain failed; check the Gemini key and your connection now, not in front of an audience.
+3. On the wrap-up panel, click **Download .md** (and **Download .json**). ✅ both files land in your
+   Downloads folder, named `meeting-demo-<timestamp>`, and the .md opens with the summary, decisions,
+   action items and the full transcript. **Copy** puts the same markdown on the clipboard — it needs a
+   secure context, so it works over the tunnel and on localhost but not over plain http.
 
-Both are mid-demo LLM round-trips with nothing to fall back on if the plumbing is wrong — which is exactly
+Both LLM steps are mid-demo round-trips with nothing to fall back on if the plumbing is wrong — which is exactly
 why they get verified while you can still fix them.
 
 ❌ any of these → Troubleshooting, and fix it before teammates are watching.

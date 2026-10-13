@@ -6,6 +6,36 @@ const enc = new TextEncoder()
 const dec = new TextDecoder()
 const fmt = (ts) => `${String(Math.floor(ts / 60)).padStart(2, '0')}:${String(Math.floor(ts % 60)).padStart(2, '0')}`
 
+// Everything shown after End meeting is already in this component's state, so the
+// export is a pure serialize — no backend, and nothing that could trigger a second
+// wrap-up (which the agent would ignore anyway: one per session).
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }))
+  const a = Object.assign(document.createElement('a'), { href: url, download: name })
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+const asMarkdown = (m) =>
+  [
+    `# ${m.room} — ${new Date(m.exported_at).toLocaleString()}`,
+    '',
+    '## Summary',
+    m.wrapup.summary,
+    '',
+    '## Decisions',
+    ...m.wrapup.decisions.map((d) => `- ${d}`),
+    '',
+    '## Action items',
+    ...m.wrapup.action_items.map((a) => `- **${a.owner}**: ${a.task}`),
+    '',
+    ...(m.qa.length ? ['## Questions asked', ...m.qa.flatMap((q) => [`**${q.speaker}:** ${q.question}`, `> ${q.answer}`, '']), ''] : []),
+    '## Transcript',
+    ...m.transcript.map((s) => `[${fmt(s.start_ts)}] **${s.speaker_id}** ${s.text}`),
+    '',
+    `_Wrap-up via ${m.wrapup.model}. Transcript as received by ${m.exported_by}._`,
+  ].join('\n')
+
 export default function App() {
   const [room, setRoom] = useState(null)
   const [form, setForm] = useState({ room: 'demo', identity: '' })
@@ -91,6 +121,30 @@ export default function App() {
     }
   }
 
+  function meetingData() {
+    return {
+      room: room.name,
+      exported_at: new Date().toISOString(),
+      exported_by: room.localParticipant.identity,
+      wrapup,
+      // Finals only: interims are superseded by them and would duplicate lines.
+      transcript: finals,
+      qa: qas.map(({ speaker, question, answer, latency, model_used }) => ({ speaker, question, answer, latency_s: latency, model_used })),
+      rolling_summary: summary,
+    }
+  }
+
+  const stamp = () => `meeting-${room.name}-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '')}`
+
+  const saveJson = () => download(`${stamp()}.json`, JSON.stringify(meetingData(), null, 2), 'application/json')
+  const saveMarkdown = () => download(`${stamp()}.md`, asMarkdown(meetingData()), 'text/markdown')
+  const copyMarkdown = () =>
+    navigator.clipboard.writeText(asMarkdown(meetingData())).then(
+      () => addLog('wrap-up copied to clipboard', 'ok'),
+      // Clipboard needs a secure context: fine over the HTTPS tunnel and on localhost, not over plain http.
+      (e) => addLog(`copy failed: ${e.message}`, 'warn'),
+    )
+
   const send = (type) => room?.localParticipant.publishData(enc.encode(JSON.stringify({ type })), { reliable: true, topic: TOPIC })
 
   const startAsk = () => {
@@ -172,6 +226,11 @@ export default function App() {
                 <h3>Action items</h3>
                 <ul>{wrapup.action_items.map((a, i) => <li key={i}><b>{a.owner}</b>: {a.task}</li>)}</ul>
                 <small>via {wrapup.model}</small>
+                <div className="actions">
+                  <button onClick={saveJson}>Download .json</button>
+                  <button onClick={saveMarkdown}>Download .md</button>
+                  <button onClick={copyMarkdown}>Copy</button>
+                </div>
               </>
             )}
           </section>
