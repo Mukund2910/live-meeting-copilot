@@ -45,11 +45,13 @@ flowchart TD
     WRAP --> OUT["Structured Output<br/>(decisions, action items)"]
 
     subgraph LLM["LLM Fallback Chain"]
-        M1["Gemini 2.5 Flash (primary)"]
-        M2["Gemini 2.5 Flash-Lite (fallback 1)"]
-        M3["Groq / local Ollama (fallback 2, optional)"]
+        M1["gemini-3.6-flash (primary)"]
+        M2["gemini-3.5-flash-lite (fallback 1)"]
+        M3["gemini-3.1-flash-lite (fallback 2)"]
+        M4["gemini-3.8-flash (fallback 3)"]
         M1 -.429/5xx + backoff.-> M2
         M2 -.429/5xx + backoff.-> M3
+        M3 -.429/5xx + backoff.-> M4
     end
 
     SUMM -.uses.-> LLM
@@ -82,14 +84,17 @@ The rolling buffer holds recent raw transcript. A debounced summarizer fires on 
 ### 2.5 LLM fallback chain (FR-7)
 All LLM-using stages (summarizer, Q&A, wrap-up) call a shared client that implements a fallback chain:
 
-1. **Primary:** Gemini 2.5 Flash
-2. **Fallback 1:** Gemini 2.5 Flash-Lite (separate model quota, higher RPM)
-3. **Fallback 2 (optional):** a second provider entirely (Groq free tier or local Ollama) for provider-independence
+1. **Primary:** `gemini-3.6-flash`
+2. **Fallback 1:** `gemini-3.5-flash-lite`
+3. **Fallback 2:** `gemini-3.1-flash-lite`
+4. **Fallback 3:** `gemini-3.8-flash`
+
+The chain is four free-tier Gemini models spanning three generations and both the flash and flash-lite families, so a single model's throttle or outage cannot stall the meeting. It is configured by `GEMINI_MODELS` and ordered by measured p50 on this project's own Q&A prompt, since a link slower than the answer deadline is no use as a fallback (see README for the measurements). The 2.5 family named in earlier drafts is no longer usable: Google limits 2.5 access to projects that already used it, so `gemini-2.5-flash-lite` returns 404. A second provider (Groq / local Ollama) stays a documented option but is not needed — four independent quota pools already satisfy FR-7.
 
 On a 429 or 5xx, the client applies exponential backoff and cascades to the next model. It reads the error response to back off adaptively — it must **not** hardcode assumed RPM/RPD numbers, because free-tier quotas change without notice. Every fallback/backoff event is logged (FR-11).
 
 ### 2.6 Voice trigger + live Q&A (FR-8, FR-9, FR-12)
-A voice trigger (wake phrase such as "Hey co-pilot", or a push-to-ask control in the UI) marks the following utterance as a question. The question text plus `rolling_summary + recent_raw_window` is sent to the LLM, and the answer is synthesized to speech (ElevenLabs or Cartesia) and published back into the room as the agent's audio track. First-audio latency from question-end is measured per event.
+A voice trigger (wake phrase such as "Hey co-pilot", or a push-to-ask control in the UI) marks the following utterance as a question. The question text plus `rolling_summary + recent_raw_window` is sent to the LLM, and the answer is synthesized to speech (Sarvam, or Cartesia) and published back into the room as the agent's audio track. First-audio latency from question-end is measured per event.
 
 ### 2.7 End-of-meeting wrap-up (FR-10)
 On meeting end, the agent runs a final LLM pass over the rolling context to produce a structured summary (decisions, topics discussed) and an action-item list (`{owner, task}`). Output is structured (JSON-then-render), not free prose, so it can be displayed or later exported.
@@ -146,10 +151,10 @@ The hard part of this system is not any single component but their concurrent op
 | Layer | Choice | Notes |
 |-------|--------|-------|
 | Real-time transport | LiveKit + LiveKit Agents SDK | Per-participant tracks are the enabling feature. |
-| STT | Deepgram (streaming) or Whisper streaming | One session per track. |
-| LLM | Gemini 2.5 Flash / Flash-Lite (free tier) | Via fallback chain; Pro is paid-only and out of scope. |
-| Fallback provider (optional) | Groq free tier or local Ollama | Provider-independence for FR-7. |
-| TTS | ElevenLabs or Cartesia | Streaming preferred for latency. |
+| STT | Sarvam (streaming, code-mix) by default; Deepgram switchable via `STT_PROVIDER` | One session per track. |
+| LLM | Four free-tier Gemini 3.x Flash / Flash-Lite models (`GEMINI_MODELS`) | Via fallback chain; Pro is paid-only and out of scope. The 2.5 family is unavailable to new projects. |
+| Second provider (optional, unused) | Groq free tier or local Ollama | Not needed: the four-model chain already gives independent quota pools. |
+| TTS | Sarvam (code-mix) by default; Cartesia switchable via `TTS_PROVIDER` | Streaming, for first-audio latency. |
 | Backend | Python 3.11.5, FastAPI + asyncio | Orchestration, assembly, context, LLM client. |
 | Frontend | React + LiveKit JS client | Join room, render live transcript, push-to-ask control. |
 | Dev environment | Windows, VS Code, Miniconda | No GPU required for MVP. |

@@ -94,7 +94,7 @@ Open the client in 2–3 browser windows (or devices), join the **same room** wi
 4. **Fallback** — click **Simulate 429**, then ask a question or click **Summarize now**. The System log shows `backoff · gemini-3.6-flash · HTTP 429…` followed by `fallback · gemini-3.5-flash-lite`. Click it repeatedly to walk further down the chain.
 5. **Wrap-up** — click **End meeting** (or everyone leaves). Summary, decisions and `owner: task` action items appear; the agent also logs the JSON.
 
-Offline checks (no keys needed): `cd backend; python -m pytest -q` (15 checks)
+Offline checks (no keys needed): `cd backend; python -m pytest -q` (16 checks)
 
 ### Measured on a real run
 
@@ -112,7 +112,7 @@ Against LiveKit Cloud with Sarvam STT/TTS and the Gemini chain, two speakers wit
 
 Both stacks work behind the same interface. Which to run depends on the meeting, not the code.
 
-| | **Deepgram + Cartesia** (default) | **Sarvam** |
+| | **Deepgram + Cartesia** | **Sarvam** (default) |
 |---|---|---|
 | Timestamps | word-level (`aligned_transcript='word'`) — overlap ordering (FR-4) is exact | none per segment; start is inferred from the VAD speech-start mark |
 | Forcing a final on push-to-ask | `flush()` sends `Finalize`, so the question's final arrives at once | flush does not end a turn under VAD; release waits ~0.8s or answers from interim |
