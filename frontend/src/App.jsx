@@ -139,7 +139,13 @@ export default function App() {
     }
   }
 
-  const stamp = () => `meeting-${room.name}-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '')}`
+  // Local time with the date and time kept apart: the UTC one-liner this replaced
+  // produced "...2026-10-140435", which reads as neither a date nor a time.
+  const stamp = () => {
+    const d = new Date()
+    const p = (n) => String(n).padStart(2, '0')
+    return `meeting-${room.name}-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`
+  }
 
   const saveJson = () => download(`${stamp()}.json`, JSON.stringify(meetingData(), null, 2), 'application/json')
   const saveMarkdown = () => download(`${stamp()}.md`, asMarkdown(meetingData()), 'text/markdown')
