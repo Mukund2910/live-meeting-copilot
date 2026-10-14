@@ -49,7 +49,12 @@ export default function App() {
   const [asking, setAsking] = useState(false)
   const bottom = useRef(null)
 
-  useEffect(() => bottom.current?.scrollIntoView({ block: 'end' }), [finals, interims])
+  // Block body on purpose: a concise arrow would return scrollIntoView's value as
+  // the effect's cleanup, and React 19 throws "destroy is not a function" on the
+  // next run — which unmounts the whole app the first time a transcript arrives.
+  useEffect(() => {
+    bottom.current?.scrollIntoView({ block: 'end' })
+  }, [finals, interims])
 
   const addLog = (text, kind = 'info') => setLog((l) => [...l.slice(-199), { text, kind, at: new Date().toLocaleTimeString() }])
 

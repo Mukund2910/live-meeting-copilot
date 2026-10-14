@@ -299,18 +299,32 @@ The token fetch is relative (`/token`), proxied by Vite to `localhost:8000`. →
 check. Vite up but token server down gives a 502; both down and the page itself won't load. Teammates
 never contact port 8000 directly, so there is nothing to repoint on their side.
 
-**4. Everyone's in the room, transcript works, but the co-pilot does nothing**
+**4. Everyone joins fine, but the co-pilot never appears and every panel stays empty**
+LiveKit dispatches an agent **when the room is created**, not when the worker starts. A room that
+already exists — because a browser tab somewhere is still connected to it — will never get an agent,
+no matter how healthy the worker is. This is the trap: `curl.exe http://localhost:8081/` says `OK`,
+the worker logs `registered worker`, and no job request ever arrives.
+→ Close every tab on that room, run `cd backend; python preflight.py clean`, and only then join. The
+order that always works is **worker first, room second**. To confirm who is actually in a room:
+
+```powershell
+cd backend; python preflight.py
+```
+
+It lists live rooms; a room with participants and no agent is this failure.
+
+**5. Everyone's in the room, transcript works, but the co-pilot does nothing**
 The worker isn't registered, or a *stale* worker took the job. → `curl.exe http://localhost:8081/` must
 return `OK`. If it does but the room has no co-pilot participant, a second worker process is holding
 the dispatch: `Get-Process python`, kill the one you didn't start, have everyone rejoin. LiveKit
 dispatches a room once, at join time, so restarting the worker mid-meeting does **not** retroactively
 join it.
 
-**5. One participant's lines never appear**
+**6. One participant's lines never appear**
 Their mic is muted at the OS level, or they joined before allowing it. → Terminal 2 logs
 `STT session started for <name>` once per person; no line means no audio track was published. Have them
 rejoin and allow the mic.
 
-**6. The co-pilot's own answers appear as transcript lines**
+**7. The co-pilot's own answers appear as transcript lines**
 Someone isn't wearing headphones. → Headphones. The agent's own track is filtered out by participant
 kind, but a speaker bleeding into a human mic is indistinguishable from that human talking.
