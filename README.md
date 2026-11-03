@@ -93,7 +93,7 @@ Open the client in 2–3 browser windows (or devices), join the **same room** wi
 1. **Attribution + overlap** — talk in two windows at the same time. Both lines appear, each under the right name, ordered by start time. The agent log shows `STT session started for <name>` once per participant.
 2. **Mid-meeting Q&A** — after some discussion, hold **Hold to ask co-pilot**, ask e.g. "what did we say about the budget?", release. The answer is spoken into the room and shown in the Q&A panel.
 3. **Latency** — each Q&A shows `N.NNs to first audio`; the agent logs `Q&A latency …` (question-end → first audio frame).
-4. **Fallback** — click **Simulate 429**, then ask a question or click **Summarize now**. The System log shows `backoff · gemini-3.6-flash · HTTP 429…` followed by `fallback · gemini-3.5-flash-lite`. Click it repeatedly to walk further down the chain.
+4. **Fallback** — watch the System log during any LLM call. When the free tier throttles or a model is down you see `backoff · gemini-3.6-flash · HTTP 429…` followed by `fallback · gemini-3.5-flash-lite`, and the answer still arrives from the next model. Offline, `test_core.py` drives the same path deterministically.
 5. **Wrap-up** — click **End meeting** (or everyone leaves). Summary, decisions and `owner: task` action items appear; the agent also logs the JSON.
 
 Offline checks (no keys needed): `cd backend; python -m pytest -q` (17 checks)

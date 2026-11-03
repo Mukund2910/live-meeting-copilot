@@ -165,9 +165,9 @@ Open the `https://….trycloudflare.com` URL in your own browser.
 
 **Then dry-run the two parts you cannot fix live.** Still alone in the room, before sharing anything:
 
-1. Click **Simulate 429**, then **Summarize now**. ✅ the **System log** panel renders a `backoff · … HTTP 429`
-   line followed by `fallback · … cascading from …` — see §3.3 for the exact shape. ❌ nothing in the panel
-   → the data channel isn't delivering; rejoin, and if it persists check terminal 2 for `publish_data failed`.
+1. Click **Summarize now**. ✅ the **System log** panel gets a `rolling summary updated via …` line and the
+   Rolling summary panel fills in. ❌ nothing in either → the data channel isn't delivering; rejoin, and if
+   it persists check terminal 2 for `publish_data failed`.
 2. Click **End meeting**. ✅ a summary, decisions and `owner: task` action items render in the wrap-up panel
    — one sentence of your own speech is enough content for it to produce something. ❌ `wrapup_error` → the
    whole chain failed; check the Gemini key and your connection now, not in front of an audience.
@@ -240,18 +240,22 @@ line.
 
 ### 3.3 — Rate-limit fallback cascade (FR-7, FR-11)
 
-Click **Simulate 429**, then **Summarize now** (or ask another question).
-
-Watch the browser's **System log** panel:
+Nothing to click — point at the **System log** panel whenever it shows a cascade. On the free tier
+these happen on their own, and every one is surfaced live:
 
 ```
 backoff  · gemini-3.6-flash      · HTTP 429; cooling down …s (provider retry hint)
 fallback · gemini-3.5-flash-lite · cascading from gemini-3.6-flash
 ```
 
-The answer still arrives. Click **Simulate 429** repeatedly to walk further down the four-model chain.
-Point out that the backoff interval comes from the provider's own retry hint when it sends one — no
-RPM/RPD number is hardcoded anywhere, because free-tier quotas change without notice.
+The answer still arrives, a second or two later, from the next model. Point out that the backoff
+interval comes from the provider's own retry hint when it sends one — no RPM/RPD number is hardcoded
+anywhere, because free-tier quotas change without notice.
+
+If the demo happens to run clean and the panel stays quiet, say what *would* appear and move on; the
+chain is covered by `test_core.py` offline, and a quiet log is the system working. (A **Simulate 429**
+button used to force this on cue. It was removed; `FallbackLLM.simulate_rate_limit()` still exists if
+you ever want it back.)
 
 ### 3.4 — End-of-meeting wrap-up (FR-10)
 

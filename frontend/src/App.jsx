@@ -202,7 +202,6 @@ export default function App() {
         >
           {asking ? 'Listening… release to ask' : 'Hold to ask co-pilot'}
         </button>
-        <button onClick={() => send('simulate_rate_limit')}>Simulate 429</button>
         <button onClick={() => send('summarize_now')}>Summarize now</button>
         <button onClick={() => send('end_meeting')}>End meeting</button>
         <button onClick={() => room.disconnect()}>Leave</button>
