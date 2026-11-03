@@ -54,6 +54,42 @@ const hue = (name) => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 36
 
 const clock = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 
+function WrapUp({ wrapup, actions }) {
+  if (!wrapup) return <p className="empty">Not generated yet.</p>
+  if (wrapup.pending) return <p className="empty">Writing the wrap-up…</p>
+  if (wrapup.error) return <p className="error">{wrapup.error}</p>
+  return (
+    <>
+      <p>{wrapup.summary}</p>
+      {wrapup.decisions.length > 0 && (
+        <>
+          <h4>Decisions</h4>
+          <ul>{wrapup.decisions.map((d, i) => <li key={i}>{d}</li>)}</ul>
+        </>
+      )}
+      {wrapup.action_items.length > 0 && (
+        <>
+          <h4>Action items</h4>
+          <ul className="actions-list">
+            {wrapup.action_items.map((a, i) => (
+              <li key={i}>
+                <span className="owner">{a.owner}</span>
+                {a.task}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      <small>via {wrapup.model}</small>
+      <div className="actions">
+        <button onClick={actions.md}>Download .md</button>
+        <button onClick={actions.json}>Download .json</button>
+        <button onClick={actions.copy}>Copy</button>
+      </div>
+    </>
+  )
+}
+
 export default function App() {
   const [room, setRoom] = useState(null)
   const [form, setForm] = useState({ room: 'demo', identity: '' })
@@ -69,6 +105,7 @@ export default function App() {
   const [people, setPeople] = useState([])
   const [speaking, setSpeaking] = useState([])
   const [micOn, setMicOn] = useState(true)
+  const [ended, setEnded] = useState(false)
   const [panel, setPanel] = useState(null) // null | 'transcript' | 'summary' | 'qa' | 'activity'
   const [captions, setCaptions] = useState(true)
   const [now, setNow] = useState(clock())
@@ -136,6 +173,19 @@ export default function App() {
     e.preventDefault()
     setError('')
     setJoining(true)
+    // Joining a second meeting in the same tab must not inherit the first one's
+    // state: without this the ended screen reappears instead of the call, and the
+    // old transcript shows under the new room.
+    setEnded(false)
+    setFinals([])
+    setInterims({})
+    setQas([])
+    setLog([])
+    setSummary('')
+    setWrapup(null)
+    setPanel(null)
+    setSpeaking([])
+    setMicOn(true)
     try {
       const q = new URLSearchParams(form)
       const res = await fetch(`/token?${q}`)
@@ -204,7 +254,13 @@ export default function App() {
       (e) => addLog(`copy failed: ${e.message}`, 'warn'),
     )
 
-  const send = (type) => room?.localParticipant.publishData(enc.encode(JSON.stringify({ type })), { reliable: true, topic: TOPIC })
+  // Returns the publish promise, and never lets a failed command die quietly:
+  // a dropped control message used to look exactly like a button that does nothing.
+  const send = (type) => {
+    const p = room?.localParticipant.publishData(enc.encode(JSON.stringify({ type })), { reliable: true, topic: TOPIC })
+    p?.catch((e) => addLog(`could not send "${type}": ${e.message ?? e}`, 'error'))
+    return p
+  }
 
   const startAsk = () => {
     if (asking) return
@@ -215,6 +271,24 @@ export default function App() {
     if (!asking) return
     setAsking(false)
     send('ask_end')
+  }
+
+  // A red phone means "the call is over" everywhere else, so it has to look over.
+  // We stay connected rather than disconnecting: the wrap-up is still in flight and
+  // arrives on the data channel, and the agent only ever produces one per session.
+  const endMeeting = async () => {
+    if (ended) return
+    // Await the publish before tearing the call view down. Sending and switching
+    // screens in the same tick lost the message: the agent never saw end_meeting,
+    // and the wrap-up only happened later, when leaving emptied the room.
+    await send('end_meeting')
+    setEnded(true)
+    try {
+      await room.localParticipant.setMicrophoneEnabled(false)
+      setMicOn(false)
+    } catch {
+      /* ending the meeting matters more than the mic state */
+    }
   }
 
   const toggleMic = async () => {
@@ -252,6 +326,25 @@ export default function App() {
           <p className="note">
             Free-tier model inputs may be used by the provider for model improvement. Not for confidential meetings.
           </p>
+        </div>
+      </div>
+    )
+  }
+
+  if (ended) {
+    return (
+      <div className="lobby">
+        <div className="lobby-card ended">
+          <h1>Meeting ended</h1>
+          <p className="lede">
+            {room.name} · {finals.length} line{finals.length === 1 ? '' : 's'} of transcript
+          </p>
+          <section className="wrapup">
+            <WrapUp wrapup={wrapup} actions={{ md: saveMarkdown, json: saveJson, copy: copyMarkdown }} />
+          </section>
+          <button className="primary" onClick={() => room.disconnect()}>
+            Back to home
+          </button>
         </div>
       </div>
     )
@@ -327,37 +420,10 @@ export default function App() {
 
             {panel === 'summary' && (
               <>
-                {wrapup?.pending && <p className="empty">Writing the wrap-up…</p>}
-                {wrapup?.error && <p className="error">{wrapup.error}</p>}
-                {wrapup?.summary && (
+                {wrapup && (
                   <section className="wrapup">
                     <h3>Meeting wrap-up</h3>
-                    <p>{wrapup.summary}</p>
-                    {wrapup.decisions.length > 0 && (
-                      <>
-                        <h4>Decisions</h4>
-                        <ul>{wrapup.decisions.map((d, i) => <li key={i}>{d}</li>)}</ul>
-                      </>
-                    )}
-                    {wrapup.action_items.length > 0 && (
-                      <>
-                        <h4>Action items</h4>
-                        <ul className="actions-list">
-                          {wrapup.action_items.map((a, i) => (
-                            <li key={i}>
-                              <span className="owner">{a.owner}</span>
-                              {a.task}
-                            </li>
-                          ))}
-                        </ul>
-                      </>
-                    )}
-                    <small>via {wrapup.model}</small>
-                    <div className="actions">
-                      <button onClick={saveMarkdown}>Download .md</button>
-                      <button onClick={saveJson}>Download .json</button>
-                      <button onClick={copyMarkdown}>Copy</button>
-                    </div>
+                    <WrapUp wrapup={wrapup} actions={{ md: saveMarkdown, json: saveJson, copy: copyMarkdown }} />
                   </section>
                 )}
                 <h3>Running summary</h3>
@@ -429,7 +495,7 @@ export default function App() {
             <Icon name="notes" />
           </button>
 
-          <button className="icon round danger" onClick={() => send('end_meeting')} title="End meeting and write the wrap-up" aria-label="End meeting">
+          <button className="icon round danger" onClick={endMeeting} title="End meeting and write the wrap-up" aria-label="End meeting">
             <Icon name="hangup" />
           </button>
         </div>
