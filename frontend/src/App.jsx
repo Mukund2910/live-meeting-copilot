@@ -92,7 +92,7 @@ function WrapUp({ wrapup, actions }) {
 
 export default function App() {
   const [room, setRoom] = useState(null)
-  const [form, setForm] = useState({ room: 'demo', identity: '' })
+  const [form, setForm] = useState({ room: 'demo', identity: '', email: '' })
   const [error, setError] = useState('')
   const [joining, setJoining] = useState(false)
   const [finals, setFinals] = useState([]) // ordered by start_ts, mirrors the assembly service
@@ -106,6 +106,7 @@ export default function App() {
   const [speaking, setSpeaking] = useState([])
   const [micOn, setMicOn] = useState(true)
   const [ended, setEnded] = useState(false)
+  const [mail, setMail] = useState(null)
   const [panel, setPanel] = useState(null) // null | 'transcript' | 'summary' | 'qa' | 'activity'
   const [captions, setCaptions] = useState(true)
   const [now, setNow] = useState(clock())
@@ -166,6 +167,10 @@ export default function App() {
         setWrapup({ error: msg.detail })
         setPanel('summary')
         break
+      case 'mail':
+        setMail(msg)
+        addLog(msg.ok ? `notes emailed to ${msg.count} recipient(s)` : `email not sent: ${msg.detail}`, msg.ok ? 'ok' : 'warn')
+        break
     }
   }
 
@@ -183,6 +188,7 @@ export default function App() {
     setLog([])
     setSummary('')
     setWrapup(null)
+    setMail(null)
     setPanel(null)
     setSpeaking([])
     setMicOn(true)
@@ -318,6 +324,15 @@ export default function App() {
                 autoFocus
               />
             </label>
+            <label>
+              <span>Email (optional)</span>
+              <input
+                type="email"
+                value={form.email}
+                onChange={(e) => setForm({ ...form, email: e.target.value })}
+                placeholder="Get the notes when the meeting ends"
+              />
+            </label>
             <button className="primary" disabled={joining}>
               {joining ? 'Joining…' : 'Join now'}
             </button>
@@ -342,6 +357,11 @@ export default function App() {
           <section className="wrapup">
             <WrapUp wrapup={wrapup} actions={{ md: saveMarkdown, json: saveJson, copy: copyMarkdown }} />
           </section>
+          {mail && (
+            <p className={mail.ok ? 'sent' : 'error'}>
+              {mail.ok ? `Notes emailed to ${mail.count} recipient${mail.count === 1 ? '' : 's'}.` : `Email not sent: ${mail.detail}`}
+            </p>
+          )}
           <button className="primary" onClick={() => room.disconnect()}>
             Back to home
           </button>

@@ -96,7 +96,9 @@ Open the client in 2–3 browser windows (or devices), join the **same room** wi
 4. **Fallback** — watch the System log during any LLM call. When the free tier throttles or a model is down you see `backoff · gemini-3.6-flash · HTTP 429…` followed by `fallback · gemini-3.5-flash-lite`, and the answer still arrives from the next model. Offline, `test_core.py` drives the same path deterministically.
 5. **Wrap-up** — click **End meeting** (or everyone leaves). Summary, decisions and `owner: task` action items appear; the agent also logs the JSON.
 
-Offline checks (no keys needed): `cd backend; python -m pytest -q` (17 checks)
+6. **Notes by email** — enter an address on the join screen. When the wrap-up finishes, everyone who gave one is Bcc'd the summary, decisions and action items, with the transcript attached. Needs `SMTP_*` in `.env` (Gmail: an App Password); without them the agent logs that it could not send and the Activity panel says so.
+
+Offline checks (no keys needed): `cd backend; python -m pytest -q` (19 checks)
 
 ### Measured on a real run
 

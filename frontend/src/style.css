@@ -224,3 +224,4 @@ small { color: var(--muted); font-size: 0.75rem; }
 .lobby-card.ended { max-width: 560px; }
 .lobby-card.ended .wrapup { border: 0; margin-bottom: 24px; }
 .lobby-card.ended h4 { margin: 16px 0 4px; }
+.sent { color: #81c995; }

@@ -20,6 +20,8 @@ import llm as llm_mod  # noqa: E402
 from assembly import Assembly  # noqa: E402
 from context import RollingSummarizer  # noqa: E402
 from qa import QA, make_tts  # noqa: E402
+import mailer  # noqa: E402
+from models import WrapUp  # noqa: E402
 from stt import LiveKitSTTSession, make_provider  # noqa: E402
 from wrapup import wrap_up  # noqa: E402
 
@@ -70,6 +72,7 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     qa = QA(asm, summarizer, chain, voice, source, publish, flush_stt=lambda who: sessions[who].flush() if who in sessions else None)
     wrapup_task: asyncio.Task | None = None
+    emails: dict[str, str] = {}  # identity -> address, this meeting only; never written anywhere
 
     async def transcribe(identity: str, track: rtc.Track) -> None:
         # FR-3: one STT session per participant track; the identity is bound here,
@@ -89,6 +92,16 @@ async def entrypoint(ctx: JobContext) -> None:
 
     def is_human(p: rtc.RemoteParticipant) -> bool:
         return p.kind != AGENT_KIND
+
+    def remember_email(p: rtc.RemoteParticipant) -> None:
+        # Recorded on arrival and kept: by the time the notes go out the person has
+        # usually left, and remote_participants no longer contains them.
+        if is_human(p) and p.metadata and mailer.valid(p.metadata):
+            emails[p.identity] = p.metadata
+
+    @room.on("participant_connected")
+    def on_participant_connected(p: rtc.RemoteParticipant) -> None:
+        remember_email(p)
 
     @room.on("track_subscribed")
     def on_track_subscribed(track: rtc.Track, pub: rtc.RemoteTrackPublication, p: rtc.RemoteParticipant) -> None:
@@ -115,6 +128,30 @@ async def entrypoint(ctx: JobContext) -> None:
             return
         log.info("WRAP-UP via %s:\n%s", model, result.model_dump_json(indent=2))
         await publish({"type": "wrapup", "wrapup": result.model_dump(), "model": model})
+        await mail_notes(result)
+
+    async def mail_notes(result: WrapUp) -> None:
+        """One send, once the wrap-up exists, to everyone who was in the room.
+
+        Not as each participant leaves: the wrap-up does not exist until the
+        meeting is over, so an early leaver would get notes with no summary.
+        """
+        to = sorted(set(emails.values()))
+        if not to:
+            return
+        if not mailer.configured():
+            log.warning("%d participant(s) gave an address but SMTP is not configured", len(to))
+            await publish({"type": "mail", "ok": False, "detail": "email is not configured on the agent"})
+            return
+        try:
+            msg = mailer.compose(room.name, result, asm.transcript, to)
+            await asyncio.to_thread(mailer.send, msg)  # smtplib blocks; keep it off the loop
+        except Exception as e:  # noqa: BLE001 — a failed send must not take the meeting with it
+            log.exception("sending the notes failed")
+            await publish({"type": "mail", "ok": False, "detail": f"{type(e).__name__}: {e}"})
+            return
+        log.info("meeting notes emailed to %d recipient(s)", len(to))
+        await publish({"type": "mail", "ok": True, "count": len(to)})
 
     def end_meeting() -> asyncio.Task:
         nonlocal wrapup_task
@@ -159,6 +196,8 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
     track = rtc.LocalAudioTrack.create_audio_track("copilot-voice", source)
     await room.local_participant.publish_track(track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE))
+    for p in room.remote_participants.values():
+        remember_email(p)  # people already here when the agent arrived
     spawn(asm.run())
     spawn(summarizer.run())
     log.info("co-pilot joined room %s", room.name)  # FR-1

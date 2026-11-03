@@ -75,6 +75,59 @@ class FakeStream:
             yield ev
 
 
+def test_email_validation_rejects_header_injection():
+    """The address becomes an email header, so a newline in it is an attack.
+
+    Anything that smuggles in a CR/LF could add its own Bcc: and quietly fan the
+    meeting notes out to a stranger.
+    """
+    import mailer
+
+    assert mailer.valid("someone@example.com")
+    assert mailer.valid("first.last+tag@sub.example.co.uk")
+    for bad in (
+        "someone@example.com\nBcc: attacker@evil.com",
+        "someone@example.com\rBcc: attacker@evil.com",
+        "someone@example.com, attacker@evil.com",
+        "no-at-sign",
+        "spaces in@example.com",
+        "trailing@example",
+        "",
+    ):
+        assert not mailer.valid(bad), bad
+
+
+def test_compose_bccs_everyone_and_attaches_the_transcript(monkeypatch):
+    import mailer
+    from models import ActionItem, WrapUp
+
+    monkeypatch.setenv("SMTP_USER", "bot@example.com")
+    monkeypatch.setenv("SMTP_FROM", "bot@example.com")
+    wrap = WrapUp(
+        summary="We agreed the budget.",
+        decisions=["Ship on Friday"],
+        action_items=[ActionItem(owner="Asha", task="Send the deck")],
+    )
+    transcript = [
+        TranscriptSegment(speaker_id="Asha", text="Budget is five lakh.", start_ts=5.0, end_ts=7.0, is_final=True),
+    ]
+    msg = mailer.compose("standup", wrap, transcript, ["a@example.com", "b@example.com"])
+
+    # Recipients go in Bcc: everyone gets the notes, nobody gets the guest list.
+    assert msg["To"] == "bot@example.com"
+    assert "a@example.com" in msg["Bcc"] and "b@example.com" in msg["Bcc"]
+    assert "standup" in msg["Subject"]
+
+    body = msg.get_body(preferencelist=("plain",)).get_content()
+    assert "We agreed the budget." in body
+    assert "Ship on Friday" in body
+    assert "Asha: Send the deck" in body
+
+    attachment = next(a for a in msg.iter_attachments())
+    assert attachment.get_filename() == "transcript-standup.md"
+    assert "Budget is five lakh." in attachment.get_content()
+
+
 def test_provider_plugins_are_imported_at_module_scope():
     """A lazy plugin import inside make_provider()/make_tts() crashes every job.
 
