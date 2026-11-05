@@ -175,6 +175,63 @@ def test_stt_session_attributes_every_segment_to_its_track():
     assert out[2].start_ts >= 10.0  # untimed interim lands at "now", not at 00:00
 
 
+def test_language_lock_drops_a_drifted_final_and_room_noise():
+    """A confident mis-detection rewrites a line into another script.
+
+    Real meeting: Hindi speech came back tagged or-IN at 0.82 confidence, so the
+    transcript carried a line of Odia nobody had said. One track is one person, so
+    the first confident detection locks it.
+    """
+    def ev(kind, text, lang, conf):
+        return lk_stt.SpeechEvent(
+            type=kind,
+            alternatives=[lk_stt.SpeechData(language=lang, text=text, start_time=0.0, end_time=1.0, confidence=conf)],
+        )
+
+    F = lk_stt.SpeechEventType.FINAL_TRANSCRIPT
+    events = [
+        ev(F, "theek hai budget", "hi-IN", 0.96),   # locks the track to hi-IN
+        ev(F, "sundara heiki", "or-IN", 0.82),      # confident drift -> dropped
+        ev(F, ".", "hi-IN", 0.9),                   # room noise -> dropped
+        ev(F, "aur ye hamara option", "hi-IN", 0.94),
+    ]
+    provider = SimpleNamespace(stream=lambda: FakeStream(events))
+
+    async def frames():
+        for _ in range(2):
+            yield object()
+
+    async def go():
+        return [seg async for seg in LiveKitSTTSession(provider, "mukund", time.time()).run(frames())]
+
+    out = run(go())
+    assert [s.text for s in out] == ["theek hai budget", "aur ye hamara option"]
+
+
+def test_language_lock_waits_for_a_confident_detection():
+    """A shaky first guess must not become the lock for the whole meeting."""
+    def ev(text, lang, conf):
+        return lk_stt.SpeechEvent(
+            type=lk_stt.SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[lk_stt.SpeechData(language=lang, text=text, start_time=0.0, end_time=1.0, confidence=conf)],
+        )
+
+    events = [ev("haan", "or-IN", 0.23), ev("budget kitna hai", "hi-IN", 0.95), ev("sundara", "or-IN", 0.9)]
+    provider = SimpleNamespace(stream=lambda: FakeStream(events))
+
+    async def frames():
+        for _ in range(2):
+            yield object()
+
+    async def go():
+        return [seg async for seg in LiveKitSTTSession(provider, "mukund", time.time()).run(frames())]
+
+    out = run(go())
+    # The 0.23 guess is kept but does not lock; hi-IN at 0.95 locks and the later
+    # or-IN line is dropped.
+    assert [s.text for s in out] == ["haan", "budget kitna hai"]
+
+
 def test_final_without_provider_start_time_uses_speech_start_mark():
     # Sarvam's realtime API sends no start_s, only an end position and a VAD
     # start-of-speech event; ordering across speakers depends on recovering it.

@@ -220,7 +220,15 @@ export default function App() {
       r.on(RoomEvent.Disconnected, () => setRoom(null))
       await r.connect(url, token)
       await r.startAudio()
-      await r.localParticipant.setMicrophoneEnabled(true)
+      // Attribution is per-track, so whatever your microphone picks up is recorded
+      // as you — including the person behind you. The browser's own processing is
+      // the first line of defence; ask for it explicitly rather than hoping the
+      // device defaults are on.
+      await r.localParticipant.setMicrophoneEnabled(true, {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      })
       roster()
       setRoom(r)
     } catch (err) {
