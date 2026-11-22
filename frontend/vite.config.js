@@ -12,4 +12,15 @@ export default defineConfig({
     host: true,          // bind 0.0.0.0 so the tunnel can reach it
     allowedHosts: true,  // ponytail: accept any tunnel hostname; name the host if this is ever more than a demo
   },
+  // Dev mode serves every module as its own request. That is free on localhost
+  // (4ms) and ruinous through the tunnel (~640ms each), so a remote join spends
+  // minutes fetching hundreds of modules. `vite build` collapses them into three
+  // files; preview serves those with the same proxy and port, so the tunnel and
+  // the share URL need no change. Use `npm run demo` for anything remote.
+  preview: {
+    proxy: { '/token': 'http://localhost:8000' },
+    host: true,
+    allowedHosts: true,
+    port: 5173,
+  },
 })
