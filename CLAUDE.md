@@ -19,17 +19,17 @@ A voice agent that joins a live LiveKit meeting, transcribes every participant w
 
 - **Follow the build order in `ARCHITECTURE.md` §6.** Get each stage running end to end before starting the next. Do not scaffold FR-8 while FR-3 is still stubbed.
 - **Reference requirements by ID** (FR-1 … FR-15) in commits and PRs so work traces back to the PRD.
-- **One STT provider behind an abstraction.** Interface Deepgram/Whisper behind a single `STTSession` interface so the provider is swappable without touching callers.
+- **One STT provider behind an abstraction.** Sarvam is the default (streaming, code-mix); Deepgram is switchable via `STT_PROVIDER`. Both sit behind the single `STTSession` interface so the provider is swappable without touching callers. Plugin modules must be imported at **module scope** in `stt.py`/`tts.py` — the SDK rejects plugin registration off the main thread, and job entrypoints run on worker threads.
 - **Async isolation.** Each per-track STT session is its own asyncio task. No shared mutable transcript state outside the assembly service.
 - **Measure latency** (FR-12) as soon as the Q&A path exists — don't add it as an afterthought.
 - **Log every fallback/backoff** (FR-11) from the moment the LLM client exists.
 
 ## Environment
 
-- Windows, Python 3.11.5, VS Code, Miniconda.
-- Backend: FastAPI + asyncio. Frontend: React + LiveKit JS.
+- Windows + Miniconda; the `lmc` conda env is the only one with the project's deps.
 - No GPU assumed. If a component wants a GPU (e.g. local Whisper large), prefer the hosted/streaming path or a smaller model.
-- Secrets (LiveKit keys, Deepgram, Gemini, TTS) go in a `.env` that is **git-ignored**. Never commit credentials. Provide a `.env.example` with empty keys instead.
+- Secrets (LiveKit keys, Sarvam, Gemini, and the `SMTP_*` values) go in a `.env` that is **git-ignored**. Never commit credentials. Provide a `.env.example` with empty keys instead.
+- The demo is served from one laptop behind an HTTPS tunnel, not deployed. Remote joins need HTTPS (`getUserMedia` requires a secure context) and the **built** frontend, not the dev server. See `docs/ARCHITECTURE.md` §7.1 and `docs/DEMO_RUNBOOK.md`.
 
 ## Coding conventions
 

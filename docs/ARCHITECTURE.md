@@ -174,8 +174,30 @@ Each stage must run end to end before the next begins. Do not build later stages
 
 ---
 
-## 7. Open questions to resolve during build
+## 7. Open questions — resolved during build
 
-- Wake-phrase detection vs. explicit push-to-ask: start with push-to-ask (simpler, no false triggers), add wake phrase only if time allows.
-- Exact summarization interval: start at 90s, tune down toward 60s if context feels stale in testing.
-- Deepgram vs. Whisper: pick based on which free/trial path is available at build time; interface both behind one STT abstraction so the choice is swappable.
+- **Wake-phrase vs. push-to-ask → push-to-ask.** Shipped as the only trigger; no keyword model, no
+  false triggers (`qa.py`). The wake phrase was not built.
+- **Summarization interval → 90s.** `SUMMARY_INTERVAL_S` in `agent.py`, default `90`. It was not
+  tuned down; context did not feel stale in testing at 90s.
+- **STT provider → Sarvam, with Deepgram switchable.** Whisper was never used. Sarvam was chosen for
+  streaming code-mix (Hindi-English in one line); `STT_PROVIDER` selects, and both sit behind the one
+  `STTSession` abstraction, so callers are unchanged either way.
+
+### 7.1 Serving the demo
+
+The MVP is not deployed; it runs on one laptop and remote participants reach it through an HTTPS
+tunnel. Two constraints shape this and are easy to rediscover the hard way:
+
+- **`getUserMedia` requires a secure context**, so remote joins need HTTPS. A LAN IP over `http://`
+  silently never prompts for the microphone. The tunnel exists for this reason, not for reachability.
+- **The tunnel terminates at the frontend (port 5173), not the backend.** The browser fetches a
+  relative `/token`, which the frontend server proxies in-process to FastAPI on 8000, so the token
+  server is never exposed and the browser never needs CORS.
+
+For remote use the frontend is served as a **production build**, not from the dev server: tunnelled
+requests cost roughly 150–300× a loopback request, which makes dev mode's unminified, uncompressed
+modules (~2 MB) the dominant cost of the page. Built, it is three requests and ~208 KB gzipped.
+
+Operational detail — which tunnel provider, the fixed URL, and restart procedure — lives in
+`docs/DEMO_RUNBOOK.md`, since it depends on the network rather than the architecture.

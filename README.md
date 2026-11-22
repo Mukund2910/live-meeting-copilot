@@ -84,7 +84,7 @@ cd frontend; npm run dev        # open http://localhost:5173
 
 `PYTHONUTF8=1` matters on Windows: transcripts can contain `₹` or Indian-language text, and the default cp1252 console throws on those when logging.
 
-For a multi-laptop demo — teammates joining from their own machines through a cloudflared tunnel — follow [`docs/DEMO_RUNBOOK.md`](docs/DEMO_RUNBOOK.md) instead: same processes, plus the tunnel, with a health check per step.
+For a multi-laptop demo — teammates joining from their own machines through an HTTPS tunnel — follow [`docs/DEMO_RUNBOOK.md`](docs/DEMO_RUNBOOK.md) instead: same processes, plus the tunnel, with a health check per step. Two differences from the local run above: the tunnel is **zrok** at a fixed URL (`https://livemeeting-demo.shares.zrok.io`), and the frontend runs `npm run demo` rather than `npm run dev`, because dev mode's unminified modules are ~10× the bytes and tunnelled requests cost ~150–300× a loopback request.
 
 Open the client in 2–3 browser windows (or devices), join the **same room** with **different names**. Use headphones so one speaker's mic doesn't pick up another's audio.
 
